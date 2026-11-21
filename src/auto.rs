@@ -42,7 +42,7 @@ impl AutoEngine {
         // 1. Refresh processes every 1.5s
         if self.last_process_refresh.elapsed() >= Duration::from_millis(1500) || !self.initialized {
             self.sys.refresh_processes(ProcessesToUpdate::All, true);
-            self.cached_process_match = self.scan_processes(hw);
+            self.cached_process_match = self.scan_processes();
             self.last_process_refresh = Instant::now();
         }
 
@@ -75,7 +75,7 @@ impl AutoEngine {
 
         let is_upgrade = self.rank(raw_candidate) > self.rank(self.current_applied);
         let required_duration = if is_upgrade {
-            Duration::from_millis(800) // Fast 0.8s upscale for games/AI
+            Duration::from_millis(800) // Fast 0.8s upscale
         } else {
             Duration::from_secs(cfg.downscale_delay_secs) // Slower downscale to prevent jitter
         };
@@ -108,47 +108,42 @@ impl AutoEngine {
         let gpu_power = hw.gpu.as_ref().map(|g| g.power_draw_w).unwrap_or(0.0);
         let cpu_freq = hw.cpu.avg_freq_mhz;
 
-        // Turbo condition: High GPU utilization or heavy GPU power draw
-        if gpu_util >= cfg.turbo_gpu_util || gpu_power >= 110.0 {
+        // Turbo condition: High GPU utilization (>75%) AND heavy power (>90W)
+        if gpu_util >= cfg.turbo_gpu_util && gpu_power >= 90.0 {
             return (
                 Mode::Turbo,
                 format!("Высокая нагрузка GPU: {}% ({:.1}W)", gpu_util, gpu_power),
             );
         }
 
-        // Active condition: Moderate GPU load or CPU ramping up
-        if gpu_util >= cfg.chill_gpu_util || gpu_power >= 45.0 || cpu_freq > 3500.0 {
+        // Active condition: Moderate gaming/workload load (GPU power >= 45W or CPU high boost)
+        if (gpu_util >= 35 && gpu_power >= 45.0) || cpu_freq > 3800.0 {
             return (
                 Mode::Active,
-                format!("Активная нагрузка: GPU {}% ({:.1}W), CPU {:.0}MHz", gpu_util, gpu_power, cpu_freq),
+                format!("Умеренная активность: GPU {}% ({:.1}W), CPU {:.0}MHz", gpu_util, gpu_power, cpu_freq),
             );
         }
 
-        // Chill condition: System is idling or doing light media
+        // Chill condition: System is idling, desktop wallpaper (mpvpaper), or light browsing
         (
             Mode::Chill,
-            format!("Простой системы: GPU {}% ({:.1}W), 0dB тишина", gpu_util, gpu_power),
+            format!("Простой системы / видео: GPU {:.1}W, кулеры 0dB", gpu_power),
         )
     }
 
-    fn scan_processes(&self, hw: &HardwareState) -> Option<(Mode, String)> {
-        let gpu_util = hw.gpu.as_ref().map(|g| g.util_gpu_percent).unwrap_or(0);
-        let gpu_power = hw.gpu.as_ref().map(|g| g.power_draw_w).unwrap_or(0.0);
-
-        // Keywords that always trigger Turbo (heavy full-screen games, renderers)
+    fn scan_processes(&self) -> Option<(Mode, String)> {
+        // Heavy AAA games that always demand Turbo
         const HEAVY_GAMES: &[&str] = &[
             "gamescope", "wine64-preloader", "proton", "cyberpunk2077",
             "witcher3", "starfield", "eldenring", "baldursgate3",
         ];
 
-        // AI keywords: Turbo when active (CPU or GPU activity), otherwise Active
-        const AI_KEYWORDS: &[&str] = &[
-            "ollama", "vllm", "llama-box", "llama-cli", "koboldcpp",
-            "text-generation-webui", "lmstudio", "comfyui", "stable-diffusion",
-            "invokeai", "torchrun",
+        // Specific AI execution engines (when actively computing)
+        const AI_ACTIVE_RUNNERS: &[&str] = &[
+            "ollama_llama_server", "llama-cli", "vllm", "koboldcpp",
         ];
 
-        // Light games & dev tools: Active
+        // Light/esports games & creative apps
         const ACTIVE_KEYWORDS: &[&str] = &[
             "cs2", "dota2", "osu!", "minecraft", "javaw", "retroarch",
             "ryujinx", "yuzu", "rpcs3", "pcsx2", "godot", "unity", "blender",
@@ -169,32 +164,23 @@ impl AutoEngine {
                 }
             }
 
-            // 2. Active AI inference
-            for kw in AI_KEYWORDS {
-                if name_lower.contains(kw) {
-                    // If AI process is actively working (CPU > 5% or GPU > 15% or Power > 50W), engage Turbo
-                    if cpu > 5.0 || gpu_util > 15 || gpu_power > 50.0 {
-                        return Some((Mode::Turbo, format!("ИИ-инференс: {} (активен)", kw)));
-                    } else if found_candidate.is_none() {
-                        // AI is idling in background -> keep Active or Chill
-                        found_candidate = Some((Mode::Active, format!("ИИ в фоне: {}", kw)));
-                    }
+            // 2. Active AI inference runners
+            for kw in AI_ACTIVE_RUNNERS {
+                if name_lower.contains(kw) && cpu > 10.0 {
+                    return Some((Mode::Turbo, format!("ИИ-инференс: {}", kw)));
                 }
             }
 
-            // 3. Python AI scripts
-            if name_lower.contains("python") {
-                for arg in process.cmd() {
-                    let arg_str = arg.to_string_lossy().to_lowercase();
-                    for kw in AI_KEYWORDS {
-                        if arg_str.contains(kw) {
-                            if cpu > 5.0 || gpu_util > 15 || gpu_power > 50.0 {
-                                return Some((Mode::Turbo, format!("Python AI: {} (активен)", kw)));
-                            } else if found_candidate.is_none() {
-                                found_candidate = Some((Mode::Active, format!("Python AI: {} (фон)", kw)));
-                            }
-                        }
-                    }
+            // 3. Ollama / Python AI daemon: only Turbo if it is ACTUALLY generating (CPU > 20%)
+            if (name_lower == "ollama" || name_lower.contains("python")) && cpu > 20.0 {
+                // Check if it's an AI task
+                let is_ai = name_lower == "ollama" || process.cmd().iter().any(|arg| {
+                    let a = arg.to_string_lossy().to_lowercase();
+                    a.contains("torch") || a.contains("diffusers") || a.contains("ollama") || a.contains("comfy")
+                });
+
+                if is_ai {
+                    return Some((Mode::Turbo, format!("ИИ-вычисления: {} (CPU: {:.0}%)", name_lower, cpu)));
                 }
             }
 
