@@ -1,14 +1,20 @@
+pub mod auto;
 pub mod config;
 pub mod hardware;
 pub mod privilege;
 pub mod tui;
 
+use auto::{AutoDecision, AutoEngine};
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
 use config::{Config, Mode};
 use hardware::{ApplyReport, HardwareController};
 use privilege::Privilege;
 use std::io::IsTerminal;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(name = "zenflow", version, about = "⚡ Умная оптимизация системы и режимов для Linux (AMD Ryzen + NVIDIA GPU)", long_about = None)]
@@ -29,11 +35,15 @@ enum Commands {
     Active,
     /// Включить турбо-режим «Turbo» (максимум для ИИ и тяжелых игр)
     Turbo,
+    /// Включить умный авто-режим «Auto» (авто-детект ИИ, игр, компиляции и простоя)
+    Auto,
     /// Установить режим по названию
     Set {
         #[arg(value_enum)]
         mode: CliMode,
     },
+    /// Запустить фоновый демон авто-оптимизации в реальном времени
+    Daemon,
     /// Показать текущий статус процессора, видеокарты и профиля
     Status,
     /// Запустить интерактивный TUI-дашборд
@@ -47,6 +57,7 @@ enum CliMode {
     Chill,
     Active,
     Turbo,
+    Auto,
 }
 
 impl From<CliMode> for Mode {
@@ -55,6 +66,7 @@ impl From<CliMode> for Mode {
             CliMode::Chill => Mode::Chill,
             CliMode::Active => Mode::Active,
             CliMode::Turbo => Mode::Turbo,
+            CliMode::Auto => Mode::Auto,
         }
     }
 }
@@ -70,7 +82,7 @@ fn main() {
             "active" => Mode::Active,
             "turbo" => Mode::Turbo,
             _ => {
-                eprintln!("Неизвестный режим: {}", mode_str);
+                eprintln!("Неизвестный режим для применения: {}", mode_str);
                 std::process::exit(1);
             }
         };
@@ -86,7 +98,11 @@ fn main() {
         Some(Commands::Chill) => apply_mode(Mode::Chill, &mut config, &config_path),
         Some(Commands::Active) => apply_mode(Mode::Active, &mut config, &config_path),
         Some(Commands::Turbo) => apply_mode(Mode::Turbo, &mut config, &config_path),
+        Some(Commands::Auto) => {
+            apply_mode(Mode::Auto, &mut config, &config_path);
+        }
         Some(Commands::Set { mode }) => apply_mode(mode.into(), &mut config, &config_path),
+        Some(Commands::Daemon) => run_daemon(&mut config, &config_path),
         Some(Commands::Status) => print_status(&config),
         Some(Commands::Tui) => {
             if let Err(e) = tui::run_tui(config, config_path) {
@@ -107,7 +123,28 @@ fn main() {
     }
 }
 
-fn apply_mode(mode: Mode, config: &mut Config, config_path: &std::path::Path) {
+fn apply_mode(mode: Mode, config: &mut Config, config_path: &Path) {
+    if mode == Mode::Auto {
+        config.active_mode = Mode::Auto;
+        let _ = config.save_to(config_path);
+        println!("{}", "🤖 Включен умный Авто-режим (Auto Mode)!".cyan().bold());
+        println!("Система будет автоматически определять запуск игр, ИИ-моделей или простой.");
+
+        let controller = HardwareController::new();
+        let state = controller.read_state();
+        let mut auto_engine = AutoEngine::new(Mode::Active);
+        let decision = auto_engine.evaluate(&state, &config.auto);
+        println!("Текущее решение: {} {} ({})", decision.target_mode.icon(), decision.target_mode.to_string().bold(), decision.reason);
+
+        // Apply initial concrete target
+        apply_concrete_mode(decision.target_mode, config, config_path);
+        return;
+    }
+
+    apply_concrete_mode(mode, config, config_path);
+}
+
+fn apply_concrete_mode(mode: Mode, config: &mut Config, config_path: &Path) {
     let profile = config.get_profile(mode).clone();
 
     if Privilege::is_root() {
@@ -121,6 +158,7 @@ fn apply_mode(mode: Mode, config: &mut Config, config_path: &std::path::Path) {
             Mode::Chill => "chill",
             Mode::Active => "active",
             Mode::Turbo => "turbo",
+            Mode::Auto => "active",
         };
 
         let res = Privilege::run_with_sudo(&["--apply-internal", mode_str]);
@@ -128,7 +166,7 @@ fn apply_mode(mode: Mode, config: &mut Config, config_path: &std::path::Path) {
             Ok(_) => {
                 config.active_mode = mode;
                 let _ = config.save_to(config_path);
-                println!("{}", format!("✔ Режим {} успешно активирован и сохранен в конфиг", mode).green().bold());
+                println!("{}", format!("✔ Режим {} успешно активирован", mode).green().bold());
             }
             Err(e) => {
                 eprintln!("{}", format!("✖ Не удалось переключить режим: {}", e).red());
@@ -136,6 +174,64 @@ fn apply_mode(mode: Mode, config: &mut Config, config_path: &std::path::Path) {
             }
         }
     }
+}
+
+fn run_daemon(config: &mut Config, config_path: &Path) {
+    println!("{}", "⚡ ZENFLOW DAEMON — Запущен фоновый мониторинг и авто-оптимизация".cyan().bold());
+    println!("Интервал проверки: {} сек. Для остановки нажмите Ctrl+C\n", config.auto.poll_interval_secs);
+
+    let running = Arc::new(AtomicBool::new(true));
+    let r = running.clone();
+    let _ = ctrlc::set_handler(move || {
+        r.store(false, Ordering::SeqCst);
+    });
+
+    let controller = HardwareController::new();
+    let mut auto_engine = AutoEngine::new(config.active_mode);
+
+    while running.load(Ordering::SeqCst) {
+        let state = controller.read_state();
+        let decision: AutoDecision = auto_engine.evaluate(&state, &config.auto);
+
+        if decision.changed {
+            println!(
+                "{} [AUTO-SWITCH] ➔ {} {} | Причина: {}",
+                chrono_now(),
+                decision.target_mode.icon(),
+                decision.target_mode.to_string().bold(),
+                decision.reason
+            );
+
+            let profile = config.get_profile(decision.target_mode).clone();
+            if Privilege::is_root() {
+                let _ = HardwareController::apply_profile(&profile);
+            } else {
+                let mode_str = match decision.target_mode {
+                    Mode::Chill => "chill",
+                    Mode::Active => "active",
+                    Mode::Turbo => "turbo",
+                    Mode::Auto => "active",
+                };
+                let _ = Privilege::run_with_sudo(&["--apply-internal", mode_str]);
+            }
+            config.active_mode = Mode::Auto;
+            let _ = config.save_to(config_path);
+        }
+
+        std::thread::sleep(Duration::from_secs(config.auto.poll_interval_secs));
+    }
+
+    println!("\nДемон остановлен.");
+}
+
+fn chrono_now() -> String {
+    let now = std::time::SystemTime::now();
+    let duration = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = duration.as_secs();
+    let hours = (secs / 3600) % 24;
+    let mins = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{:02}:{:02}:{:02}", hours, mins, s)
 }
 
 fn print_apply_report(mode: &Mode, report: &ApplyReport) {
@@ -165,7 +261,21 @@ fn print_status(config: &Config) {
     let state = controller.read_state();
 
     println!("{}", "\n⚡ ZENFLOW — Статус системы".cyan().bold());
-    println!("Активный режим: {} {} ({})\n", config.active_mode.icon(), config.active_mode.to_string().bold(), config.active_mode.description());
+
+    if config.active_mode == Mode::Auto {
+        let mut auto_engine = AutoEngine::new(Mode::Active);
+        let decision = auto_engine.evaluate(&state, &config.auto);
+        println!(
+            "Активный режим: {} {} ➔ Сейчас: {} {} ({})\n",
+            Mode::Auto.icon(),
+            "Auto (Умный)".cyan().bold(),
+            decision.target_mode.icon(),
+            decision.target_mode.to_string().bold(),
+            decision.reason.italic()
+        );
+    } else {
+        println!("Активный режим: {} {} ({})\n", config.active_mode.icon(), config.active_mode.to_string().bold(), config.active_mode.description());
+    }
 
     // CPU
     println!("{}", "💻 Процессор (CPU):".bold());
@@ -230,5 +340,5 @@ fn setup_sudo() {
         .yellow()
         .bold()
     );
-    println!("\nПосле этого режимы Chill, Active и Turbo будут переключаться мгновенно!");
+    println!("\nПосле этого режимы Chill, Active, Turbo и Auto будут переключаться мгновенно!");
 }

@@ -8,6 +8,7 @@ pub enum Mode {
     Chill,
     Active,
     Turbo,
+    Auto,
 }
 
 impl std::fmt::Display for Mode {
@@ -16,6 +17,7 @@ impl std::fmt::Display for Mode {
             Mode::Chill => write!(f, "Chill"),
             Mode::Active => write!(f, "Active"),
             Mode::Turbo => write!(f, "Turbo"),
+            Mode::Auto => write!(f, "Auto"),
         }
     }
 }
@@ -26,6 +28,7 @@ impl Mode {
             Mode::Chill => "🍃",
             Mode::Active => "🎮",
             Mode::Turbo => "🚀",
+            Mode::Auto => "🤖",
         }
     }
 
@@ -34,7 +37,12 @@ impl Mode {
             Mode::Chill => "Тихий режим: холодное железо, минимальные обороты кулеров",
             Mode::Active => "Сбалансированный: легкие игры, работа, плавный буст",
             Mode::Turbo => "Максимальный: разгон, ИИ-инференс, тяжелые игры без фризов",
+            Mode::Auto => "Умный авто-режим: автоматический выбор под запущенные задачи",
         }
+    }
+
+    pub fn is_concrete(&self) -> bool {
+        !matches!(self, Mode::Auto)
     }
 }
 
@@ -51,12 +59,37 @@ pub struct ProfileConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoConfig {
+    pub poll_interval_secs: u64,
+    pub downscale_delay_secs: u64,
+    pub turbo_gpu_util: u32,
+    pub turbo_cpu_util: u32,
+    pub chill_gpu_util: u32,
+    pub chill_cpu_util: u32,
+}
+
+impl Default for AutoConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval_secs: 2,
+            downscale_delay_secs: 6,
+            turbo_gpu_util: 65,
+            turbo_cpu_util: 60,
+            chill_gpu_util: 15,
+            chill_cpu_util: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub active_mode: Mode,
     pub refresh_interval_ms: u64,
     pub chill: ProfileConfig,
     pub active: ProfileConfig,
     pub turbo: ProfileConfig,
+    #[serde(default)]
+    pub auto: AutoConfig,
 }
 
 impl Default for Config {
@@ -94,6 +127,7 @@ impl Default for Config {
                 gpu_persistence: true,
                 trim_memory: true,
             },
+            auto: AutoConfig::default(),
         }
     }
 }
@@ -133,6 +167,7 @@ impl Config {
             Mode::Chill => &self.chill,
             Mode::Active => &self.active,
             Mode::Turbo => &self.turbo,
+            Mode::Auto => &self.active, // fallback
         }
     }
 }

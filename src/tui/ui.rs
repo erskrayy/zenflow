@@ -14,7 +14,7 @@ pub fn render(f: &mut Frame, app: &App) {
         .constraints([
             Constraint::Length(3), // Header
             Constraint::Length(12), // CPU & GPU Cards
-            Constraint::Length(9),  // Mode Selector Cards
+            Constraint::Length(9),  // Mode Selector Cards (4 columns)
             Constraint::Min(4),     // Memory & Status Footer
         ])
         .split(f.area());
@@ -29,25 +29,19 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let header_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(50),
-            Constraint::Percentage(50),
+            Constraint::Percentage(45),
+            Constraint::Percentage(55),
         ])
         .split(area);
 
     let title_spans = vec![
         Span::styled("⚡ ZENFLOW ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::styled("v0.1.0", Style::default().fg(Color::DarkGray)),
-        Span::raw("  —  Умная оптимизация железа"),
+        Span::raw(" — AMD Ryzen 5 5600 + RTX 5060"),
     ];
     let title_p = Paragraph::new(Line::from(title_spans))
         .block(Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(Color::DarkGray)));
     f.render_widget(title_p, header_chunks[0]);
-
-    let (mode_color, mode_icon) = match app.config.active_mode {
-        Mode::Chill => (Color::Green, "🍃"),
-        Mode::Active => (Color::Blue, "🎮"),
-        Mode::Turbo => (Color::LightRed, "🚀"),
-    };
 
     let priv_badge = if app.is_root {
         Span::styled(" [ROOT] ", Style::default().bg(Color::Green).fg(Color::Black).add_modifier(Modifier::BOLD))
@@ -57,15 +51,35 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(" [USER-LIMITED] ", Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD))
     };
 
-    let status_spans = vec![
-        Span::raw("Режим: "),
-        Span::styled(
+    let mut status_spans = vec![Span::raw("Режим: ")];
+    if app.config.active_mode == Mode::Auto {
+        let (eff_color, eff_icon) = match app.auto_effective_mode {
+            Mode::Chill => (Color::Green, "🍃"),
+            Mode::Active => (Color::Blue, "🎮"),
+            Mode::Turbo => (Color::LightRed, "🚀"),
+            Mode::Auto => (Color::Cyan, "🤖"),
+        };
+        status_spans.push(Span::styled(" 🤖 AUTO ", Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)));
+        status_spans.push(Span::raw(" ➔ "));
+        status_spans.push(Span::styled(
+            format!(" {} {} ", eff_icon, app.auto_effective_mode),
+            Style::default().bg(eff_color).fg(Color::Black).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        let (mode_color, mode_icon) = match app.config.active_mode {
+            Mode::Chill => (Color::Green, "🍃"),
+            Mode::Active => (Color::Blue, "🎮"),
+            Mode::Turbo => (Color::LightRed, "🚀"),
+            Mode::Auto => (Color::Cyan, "🤖"),
+        };
+        status_spans.push(Span::styled(
             format!(" {} {} ", mode_icon, app.config.active_mode),
             Style::default().bg(mode_color).fg(Color::Black).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        priv_badge,
-    ];
+        ));
+    }
+
+    status_spans.push(Span::raw(" "));
+    status_spans.push(priv_badge);
 
     let status_p = Paragraph::new(Line::from(status_spans))
         .alignment(Alignment::Right)
@@ -241,9 +255,10 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
     let mode_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(33),
-            Constraint::Percentage(34),
-            Constraint::Percentage(33),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
         ])
         .split(area);
 
@@ -257,19 +272,17 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
     let chill_block = Block::default()
-        .title(if is_chill { " ▶ [1] 🍃 CHILL (АКТИВЕН) " } else { " [1] 🍃 CHILL " })
+        .title(if is_chill { " ▶ [1] 🍃 CHILL " } else { " [1] 🍃 CHILL " })
         .borders(Borders::ALL)
         .border_type(if is_chill { BorderType::Double } else { BorderType::Plain })
         .border_style(chill_border_style);
-
     let chill_inner = chill_block.inner(mode_chunks[0]);
     f.render_widget(chill_block, mode_chunks[0]);
-
     let chill_text = vec![
-        Line::from(Span::styled("• Простой / Видео / Серфинг", Style::default().fg(Color::White))),
-        Line::from(Span::raw("• CPU: powersave (тишина)")),
-        Line::from(Span::raw("• GPU: 123W limit, 0dB кулер")),
-        Line::from(Span::raw("• Холодное железо 35-45°C")),
+        Line::from(Span::styled("• Простой / Видео", Style::default().fg(Color::White))),
+        Line::from(Span::raw("• CPU: powersave")),
+        Line::from(Span::raw("• GPU: 123W limit")),
+        Line::from(Span::raw("• 0dB тишина (35-45°C)")),
     ];
     f.render_widget(Paragraph::new(chill_text), chill_inner);
 
@@ -281,19 +294,17 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
     let active_block = Block::default()
-        .title(if is_active { " ▶ [2] 🎮 ACTIVE (АКТИВЕН) " } else { " [2] 🎮 ACTIVE " })
+        .title(if is_active { " ▶ [2] 🎮 ACTIVE " } else { " [2] 🎮 ACTIVE " })
         .borders(Borders::ALL)
         .border_type(if is_active { BorderType::Double } else { BorderType::Plain })
         .border_style(active_border_style);
-
     let active_inner = active_block.inner(mode_chunks[1]);
     f.render_widget(active_block, mode_chunks[1]);
-
     let active_text = vec![
-        Line::from(Span::styled("• Баланс / Небольшие игры / Код", Style::default().fg(Color::White))),
-        Line::from(Span::raw("• CPU: авто-буст до 4.47 GHz")),
-        Line::from(Span::raw("• GPU: 130W лимит (плавный FPS)")),
-        Line::from(Span::raw("• Без перегрева и шума вентиляторов")),
+        Line::from(Span::styled("• Игры / IDE / Код", Style::default().fg(Color::White))),
+        Line::from(Span::raw("• CPU: буст до 4.47G")),
+        Line::from(Span::raw("• GPU: 130W лимит")),
+        Line::from(Span::raw("• Плавный FPS, тихо")),
     ];
     f.render_widget(Paragraph::new(active_text), active_inner);
 
@@ -305,21 +316,47 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
     let turbo_block = Block::default()
-        .title(if is_turbo { " ▶ [3] 🚀 TURBO (АКТИВЕН) " } else { " [3] 🚀 TURBO " })
+        .title(if is_turbo { " ▶ [3] 🚀 TURBO " } else { " [3] 🚀 TURBO " })
         .borders(Borders::ALL)
         .border_type(if is_turbo { BorderType::Double } else { BorderType::Plain })
         .border_style(turbo_border_style);
-
     let turbo_inner = turbo_block.inner(mode_chunks[2]);
     f.render_widget(turbo_block, mode_chunks[2]);
-
     let turbo_text = vec![
-        Line::from(Span::styled("• Максимальный / ИИ / AAA игры", Style::default().fg(Color::White))),
-        Line::from(Span::raw("• CPU: performance (12 потоков max)")),
-        Line::from(Span::raw("• GPU: 145W полный лимит + boost")),
-        Line::from(Span::raw("• Очистка RAM + Persistence ON")),
+        Line::from(Span::styled("• ИИ / Тяжелые игры", Style::default().fg(Color::White))),
+        Line::from(Span::raw("• CPU: max 12 потоков")),
+        Line::from(Span::raw("• GPU: 145W TDP max")),
+        Line::from(Span::raw("• Persistence ON + RAM")),
     ];
     f.render_widget(Paragraph::new(turbo_text), turbo_inner);
+
+    // Auto Card [4]
+    let is_auto = active_mode == Mode::Auto;
+    let auto_border_style = if is_auto {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let auto_block = Block::default()
+        .title(if is_auto { " ▶ [4] 🤖 AUTO (АКТИВЕН) " } else { " [4] 🤖 AUTO " })
+        .borders(Borders::ALL)
+        .border_type(if is_auto { BorderType::Double } else { BorderType::Plain })
+        .border_style(auto_border_style);
+    let auto_inner = auto_block.inner(mode_chunks[3]);
+    f.render_widget(auto_block, mode_chunks[3]);
+
+    let auto_status_line = if is_auto {
+        format!("➔ Сейчас: {}", app.auto_effective_mode)
+    } else {
+        "• Анализ процессов".into()
+    };
+    let auto_text = vec![
+        Line::from(Span::styled("• Умный авто-режим", Style::default().fg(Color::White))),
+        Line::from(Span::styled(auto_status_line, Style::default().fg(Color::Cyan))),
+        Line::from(Span::raw("• Детект AI/игр/фона")),
+        Line::from(Span::raw("• Без фризов и скачков")),
+    ];
+    f.render_widget(Paragraph::new(auto_text), auto_inner);
 }
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -373,8 +410,10 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         Span::raw(" Active  "),
         Span::styled(" [3] ", Style::default().bg(Color::Red).fg(Color::Black)),
         Span::raw(" Turbo  "),
-        Span::styled(" [S] ", Style::default().bg(Color::Cyan).fg(Color::Black)),
-        Span::raw(" Настройка Sudo  "),
+        Span::styled(" [4] ", Style::default().bg(Color::Cyan).fg(Color::Black)),
+        Span::raw(" Auto  "),
+        Span::styled(" [S] ", Style::default().bg(Color::DarkGray).fg(Color::White)),
+        Span::raw(" Sudo  "),
         Span::styled(" [R] ", Style::default().bg(Color::DarkGray).fg(Color::White)),
         Span::raw(" Обновить  "),
         Span::styled(" [Q] ", Style::default().bg(Color::DarkGray).fg(Color::White)),

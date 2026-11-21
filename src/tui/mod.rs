@@ -44,6 +44,9 @@ pub fn run_tui(config: Config, config_path: PathBuf) -> Result<(), io::Error> {
                         KeyCode::Char('3') | KeyCode::Char('t') => {
                             app.switch_mode(Mode::Turbo);
                         }
+                        KeyCode::Char('4') | KeyCode::Char(' ') => {
+                            app.switch_mode(Mode::Auto);
+                        }
                         KeyCode::Char('r') => {
                             app.on_tick();
                             app.set_log("Данные оборудования обновлены вручную".into());
