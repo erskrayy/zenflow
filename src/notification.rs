@@ -4,7 +4,7 @@ use std::process::Command;
 pub struct Notifier;
 
 impl Notifier {
-    pub fn notify_mode_change(mode: Mode, reason: &str) {
+    pub fn notify_manual_switch(mode: Mode, reason: &str) {
         let (title, icon) = match mode {
             Mode::Chill => ("🍃 Zenflow — Chill", "weather-clear"),
             Mode::Active => ("🎮 Zenflow — Active", "applications-games"),
@@ -18,8 +18,17 @@ impl Notifier {
             format!("{}\nПричина: {}", mode.description(), reason)
         };
 
+        // Totally silent, low priority notification
         let _ = Command::new("notify-send")
-            .args(["-a", "Zenflow", "-i", icon, title, &body])
+            .args([
+                "-a", "Zenflow",
+                "-i", icon,
+                "-u", "low",
+                "-h", "boolean:suppress-sound:true",
+                "-h", "string:sound-name:",
+                "-t", "2500",
+                title, &body,
+            ])
             .output();
     }
 }

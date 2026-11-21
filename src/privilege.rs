@@ -15,6 +15,10 @@ impl Privilege {
             .unwrap_or(false)
     }
 
+    pub fn has_privileges() -> bool {
+        Self::is_root() || Self::can_sudo_without_password()
+    }
+
     pub fn run_with_sudo(args: &[&str]) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new("sudo");
@@ -27,7 +31,7 @@ impl Privilege {
         if status.success() {
             Ok(())
         } else {
-            Err("Команда завершилась с ошибкой или была отменена пользователем".into())
+            Err("Команда sudo завершилась с ошибкой".into())
         }
     }
 

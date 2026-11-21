@@ -171,11 +171,11 @@ fn apply_mode(mode: Mode, config: &mut Config, config_path: &Path) {
 
         let controller = HardwareController::new();
         let state = controller.read_state();
-        let mut auto_engine = AutoEngine::new(Mode::Active);
+        let mut auto_engine = AutoEngine::new(Mode::Chill);
         let decision = auto_engine.evaluate(&state, &config.auto);
         println!("Текущее решение: {} {} ({})", decision.target_mode.icon(), decision.target_mode.to_string().bold(), decision.reason);
 
-        Notifier::notify_mode_change(Mode::Auto, &format!("Цель: {} ({})", decision.target_mode, decision.reason));
+        Notifier::notify_manual_switch(Mode::Auto, &format!("Цель: {} ({})", decision.target_mode, decision.reason));
         apply_concrete_mode(decision.target_mode, config, config_path);
         return;
     }
@@ -190,7 +190,7 @@ fn apply_concrete_mode(mode: Mode, config: &mut Config, config_path: &Path) {
         let report = HardwareController::apply_profile(&profile);
         config.active_mode = mode;
         let _ = config.save_to(config_path);
-        Notifier::notify_mode_change(mode, "");
+        Notifier::notify_manual_switch(mode, "");
         print_apply_report(&mode, &report);
     } else {
         println!("{}", format!("⚡ Переключение на режим {}...", mode).cyan().bold());
@@ -198,7 +198,7 @@ fn apply_concrete_mode(mode: Mode, config: &mut Config, config_path: &Path) {
             Mode::Chill => "chill",
             Mode::Active => "active",
             Mode::Turbo => "turbo",
-            Mode::Auto => "active",
+            Mode::Auto => "chill",
         };
 
         let res = Privilege::run_with_sudo(&["--apply-internal", mode_str]);
@@ -206,7 +206,7 @@ fn apply_concrete_mode(mode: Mode, config: &mut Config, config_path: &Path) {
             Ok(_) => {
                 config.active_mode = mode;
                 let _ = config.save_to(config_path);
-                Notifier::notify_mode_change(mode, "");
+                Notifier::notify_manual_switch(mode, "");
                 println!("{}", format!("✔ Режим {} успешно активирован", mode).green().bold());
             }
             Err(e) => {
@@ -218,8 +218,15 @@ fn apply_concrete_mode(mode: Mode, config: &mut Config, config_path: &Path) {
 }
 
 fn run_daemon(config: &mut Config, config_path: &Path) {
-    println!("{}", "⚡ ZENFLOW DAEMON — Запущен фоновый мониторинг и авто-оптимизация".cyan().bold());
-    println!("Интервал проверки: {} сек. Для остановки нажмите Ctrl+C\n", config.auto.poll_interval_secs);
+    println!("{}", "⚡ ZENFLOW DAEMON — Запущен фоновый мониторинг".cyan().bold());
+    println!("Интервал проверки: {} сек. Тихое авто-переключение активного режима.", config.auto.poll_interval_secs);
+
+    let has_privileges = Privilege::has_privileges();
+    if !has_privileges {
+        eprintln!("{}", "[ВНИМАНИЕ] Фоновый демон запущен без беспарольного sudo.".yellow().bold());
+        eprintln!("{}", "Чтобы демон мог менять частоты и ватты без блокировки, настройте sudoers:".yellow());
+        eprintln!("{}", "zenflow setup\n".cyan().bold());
+    }
 
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
@@ -243,22 +250,26 @@ fn run_daemon(config: &mut Config, config_path: &Path) {
                 decision.reason
             );
 
-            Notifier::notify_mode_change(decision.target_mode, &decision.reason);
+            // NO notify-send in daemon mode! Completely quiet and silent.
 
-            let profile = config.get_profile(decision.target_mode).clone();
             if Privilege::is_root() {
+                let profile = config.get_profile(decision.target_mode).clone();
                 let _ = HardwareController::apply_profile(&profile);
-            } else {
+                config.active_mode = Mode::Auto;
+                let _ = config.save_to(config_path);
+            } else if Privilege::can_sudo_without_password() {
                 let mode_str = match decision.target_mode {
                     Mode::Chill => "chill",
                     Mode::Active => "active",
                     Mode::Turbo => "turbo",
-                    Mode::Auto => "active",
+                    Mode::Auto => "chill",
                 };
                 let _ = Privilege::run_with_sudo(&["--apply-internal", mode_str]);
+                config.active_mode = Mode::Auto;
+                let _ = config.save_to(config_path);
+            } else {
+                // Do not spam failed sudo attempts!
             }
-            config.active_mode = Mode::Auto;
-            let _ = config.save_to(config_path);
         }
 
         std::thread::sleep(Duration::from_secs(config.auto.poll_interval_secs));
@@ -306,7 +317,7 @@ fn print_status(config: &Config) {
     println!("{}", "\n⚡ ZENFLOW — Статус системы".cyan().bold());
 
     if config.active_mode == Mode::Auto {
-        let mut auto_engine = AutoEngine::new(Mode::Active);
+        let mut auto_engine = AutoEngine::new(Mode::Chill);
         let decision = auto_engine.evaluate(&state, &config.auto);
         println!(
             "Активный режим: {} {} ➔ Сейчас: {} {} ({})\n",

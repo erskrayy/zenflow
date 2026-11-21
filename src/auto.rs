@@ -22,7 +22,8 @@ pub struct AutoEngine {
 
 impl AutoEngine {
     pub fn new(initial_mode: Mode) -> Self {
-        let sys = System::new().expect("Не удалось инициализировать sysinfo");
+        let mut sys = System::new().expect("Не удалось инициализировать sysinfo");
+        sys.refresh_cpu_all();
         Self {
             sys,
             current_applied: if initial_mode.is_concrete() { initial_mode } else { Mode::Active },
@@ -39,18 +40,21 @@ impl AutoEngine {
     }
 
     pub fn evaluate(&mut self, hw: &HardwareState, cfg: &AutoConfig) -> AutoDecision {
-        // 1. Refresh processes every 1.5s
-        if self.last_process_refresh.elapsed() >= Duration::from_millis(1500) || !self.initialized {
+        self.sys.refresh_cpu_all();
+
+        // 1. Refresh processes every 2 seconds
+        if self.last_process_refresh.elapsed() >= Duration::from_millis(2000) || !self.initialized {
             self.sys.refresh_processes(ProcessesToUpdate::All, true);
             self.cached_process_match = self.scan_processes();
             self.last_process_refresh = Instant::now();
         }
 
         // 2. Determine raw candidate mode
-        let (raw_candidate, reason) = if let Some((mode, ref proc_name)) = self.cached_process_match {
-            (mode, format!("Обнаружен процесс: {}", proc_name))
+        let (raw_candidate, reason, is_explicit_process) = if let Some((mode, ref proc_name)) = self.cached_process_match {
+            (mode, format!("Обнаружен процесс: {}", proc_name), true)
         } else {
-            self.evaluate_by_metrics(hw, cfg)
+            let (mode, res) = self.evaluate_by_metrics(hw, cfg);
+            (mode, res, false)
         };
 
         // 3. First run initialization
@@ -74,10 +78,15 @@ impl AutoEngine {
         }
 
         let is_upgrade = self.rank(raw_candidate) > self.rank(self.current_applied);
-        let required_duration = if is_upgrade {
-            Duration::from_millis(800) // Fast 0.8s upscale
+        let required_duration = if is_explicit_process && is_upgrade {
+            // Known game or active AI started -> immediate response
+            Duration::from_millis(600)
+        } else if is_upgrade {
+            // General CPU/GPU metric spike -> require sustained 5 seconds of load
+            Duration::from_secs(5)
         } else {
-            Duration::from_secs(cfg.downscale_delay_secs) // Slower downscale to prevent jitter
+            // Downscale to quiet mode -> require sustained 25 seconds of quietness
+            Duration::from_secs(cfg.downscale_delay_secs.max(20))
         };
 
         let changed = if raw_candidate != self.current_applied && self.candidate_start.elapsed() >= required_duration {
@@ -106,28 +115,28 @@ impl AutoEngine {
     fn evaluate_by_metrics(&self, hw: &HardwareState, cfg: &AutoConfig) -> (Mode, String) {
         let gpu_util = hw.gpu.as_ref().map(|g| g.util_gpu_percent).unwrap_or(0);
         let gpu_power = hw.gpu.as_ref().map(|g| g.power_draw_w).unwrap_or(0.0);
-        let cpu_freq = hw.cpu.avg_freq_mhz;
+        let cpu_usage = self.sys.global_cpu_usage();
 
-        // Turbo condition: High GPU utilization (>75%) AND heavy power (>90W)
-        if gpu_util >= cfg.turbo_gpu_util && gpu_power >= 90.0 {
+        // Turbo condition: High GPU power (>95W) AND high util (>75%), or heavy sustained CPU (>65%)
+        if (gpu_util >= cfg.turbo_gpu_util && gpu_power >= 95.0) || cpu_usage >= 65.0 {
             return (
                 Mode::Turbo,
-                format!("Высокая нагрузка GPU: {}% ({:.1}W)", gpu_util, gpu_power),
+                format!("Тяжелая нагрузка: GPU {}% ({:.1}W), CPU {:.0}%", gpu_util, gpu_power, cpu_usage),
             );
         }
 
-        // Active condition: Moderate gaming/workload load (GPU power >= 45W or CPU high boost)
-        if (gpu_util >= 35 && gpu_power >= 45.0) || cpu_freq > 3800.0 {
+        // Active condition: Real 3D gaming / workload (GPU power >= 55W or CPU >= 30%)
+        if (gpu_util >= 35 && gpu_power >= 55.0) || cpu_usage >= 30.0 {
             return (
                 Mode::Active,
-                format!("Умеренная активность: GPU {}% ({:.1}W), CPU {:.0}MHz", gpu_util, gpu_power, cpu_freq),
+                format!("Умеренная нагрузка: GPU {}% ({:.1}W), CPU {:.0}%", gpu_util, gpu_power, cpu_usage),
             );
         }
 
-        // Chill condition: System is idling, desktop wallpaper (mpvpaper), or light browsing
+        // Chill condition: Desktop, live wallpaper (mpvpaper), YouTube, reading (GPU < 55W, CPU < 30%)
         (
             Mode::Chill,
-            format!("Простой системы / видео: GPU {:.1}W, кулеры 0dB", gpu_power),
+            format!("Простой / рабочий стол: GPU {:.1}W, CPU {:.0}%", gpu_power, cpu_usage),
         )
     }
 
@@ -143,12 +152,10 @@ impl AutoEngine {
             "ollama_llama_server", "llama-cli", "vllm", "koboldcpp",
         ];
 
-        // Light/esports games & creative apps
-        const ACTIVE_KEYWORDS: &[&str] = &[
+        // Light/esports games
+        const ACTIVE_GAMES: &[&str] = &[
             "cs2", "dota2", "osu!", "minecraft", "javaw", "retroarch",
-            "ryujinx", "yuzu", "rpcs3", "pcsx2", "godot", "unity", "blender",
-            "code", "rust-analyzer", "clion", "pycharm", "idea", "studio.sh",
-            "obs", "obs64", "kdenlive", "ffmpeg",
+            "ryujinx", "yuzu", "rpcs3", "pcsx2",
         ];
 
         let mut found_candidate: Option<(Mode, String)> = None;
@@ -171,9 +178,8 @@ impl AutoEngine {
                 }
             }
 
-            // 3. Ollama / Python AI daemon: only Turbo if it is ACTUALLY generating (CPU > 20%)
+            // 3. Ollama / Python AI daemon: only Turbo if ACTUALLY generating (CPU > 20%)
             if (name_lower == "ollama" || name_lower.contains("python")) && cpu > 20.0 {
-                // Check if it's an AI task
                 let is_ai = name_lower == "ollama" || process.cmd().iter().any(|arg| {
                     let a = arg.to_string_lossy().to_lowercase();
                     a.contains("torch") || a.contains("diffusers") || a.contains("ollama") || a.contains("comfy")
@@ -191,9 +197,9 @@ impl AutoEngine {
                 return Some((Mode::Turbo, format!("Компиляция: {} (нагрузка {:.0}%)", name_lower, cpu)));
             }
 
-            // 5. Active games & tools
+            // 5. Active games (only actual games, not IDEs/text editors)
             if found_candidate.is_none() {
-                for kw in ACTIVE_KEYWORDS {
+                for kw in ACTIVE_GAMES {
                     if name_lower.contains(kw) {
                         found_candidate = Some((Mode::Active, name_lower.clone()));
                         break;
