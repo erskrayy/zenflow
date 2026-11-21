@@ -1,0 +1,384 @@
+use crate::config::Mode;
+use crate::tui::app::App;
+use ratatui::{
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Gauge, Paragraph, Wrap},
+    Frame,
+};
+
+pub fn render(f: &mut Frame, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3), // Header
+            Constraint::Length(12), // CPU & GPU Cards
+            Constraint::Length(9),  // Mode Selector Cards
+            Constraint::Min(4),     // Memory & Status Footer
+        ])
+        .split(f.area());
+
+    render_header(f, app, chunks[0]);
+    render_hardware(f, app, chunks[1]);
+    render_modes(f, app, chunks[2]);
+    render_footer(f, app, chunks[3]);
+}
+
+fn render_header(f: &mut Frame, app: &App, area: Rect) {
+    let header_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(50),
+            Constraint::Percentage(50),
+        ])
+        .split(area);
+
+    let title_spans = vec![
+        Span::styled("⚡ ZENFLOW ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled("v0.1.0", Style::default().fg(Color::DarkGray)),
+        Span::raw("  —  Умная оптимизация железа"),
+    ];
+    let title_p = Paragraph::new(Line::from(title_spans))
+        .block(Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(Color::DarkGray)));
+    f.render_widget(title_p, header_chunks[0]);
+
+    let (mode_color, mode_icon) = match app.config.active_mode {
+        Mode::Chill => (Color::Green, "🍃"),
+        Mode::Active => (Color::Blue, "🎮"),
+        Mode::Turbo => (Color::LightRed, "🚀"),
+    };
+
+    let priv_badge = if app.is_root {
+        Span::styled(" [ROOT] ", Style::default().bg(Color::Green).fg(Color::Black).add_modifier(Modifier::BOLD))
+    } else if app.is_sudo_available {
+        Span::styled(" [SUDO-OK] ", Style::default().bg(Color::Blue).fg(Color::Black).add_modifier(Modifier::BOLD))
+    } else {
+        Span::styled(" [USER-LIMITED] ", Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD))
+    };
+
+    let status_spans = vec![
+        Span::raw("Режим: "),
+        Span::styled(
+            format!(" {} {} ", mode_icon, app.config.active_mode),
+            Style::default().bg(mode_color).fg(Color::Black).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        priv_badge,
+    ];
+
+    let status_p = Paragraph::new(Line::from(status_spans))
+        .alignment(Alignment::Right)
+        .block(Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(Color::DarkGray)));
+    f.render_widget(status_p, header_chunks[1]);
+}
+
+fn render_hardware(f: &mut Frame, app: &App, area: Rect) {
+    let hw_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(50),
+            Constraint::Percentage(50),
+        ])
+        .split(area);
+
+    // CPU Card
+    let cpu = &app.state.cpu;
+    let cpu_block = Block::default()
+        .title(" 💻 ПРОЦЕССОР (CPU) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    let cpu_inner = cpu_block.inner(hw_chunks[0]);
+    f.render_widget(cpu_block, hw_chunks[0]);
+
+    let cpu_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(2),
+            Constraint::Length(3),
+        ])
+        .split(cpu_inner);
+
+    let cpu_model_text = format!("Модель: {} ({} потоков)", cpu.model, cpu.thread_count);
+    f.render_widget(Paragraph::new(cpu_model_text).style(Style::default().fg(Color::White)), cpu_layout[0]);
+
+    let gov_style = if cpu.current_governor == "performance" {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+    };
+    let gov_line = Line::from(vec![
+        Span::raw("Governor: "),
+        Span::styled(&cpu.current_governor, gov_style),
+        Span::raw("  |  Драйвер: "),
+        Span::styled(&cpu.scaling_driver, Style::default().fg(Color::DarkGray)),
+    ]);
+    f.render_widget(Paragraph::new(gov_line), cpu_layout[1]);
+
+    // Temp gauge
+    let cpu_temp = cpu.temperature_c.unwrap_or(0.0);
+    let temp_ratio = (cpu_temp / 95.0).clamp(0.0, 1.0);
+    let temp_color = if cpu_temp < 55.0 {
+        Color::Green
+    } else if cpu_temp < 75.0 {
+        Color::Yellow
+    } else {
+        Color::Red
+    };
+    let temp_gauge = Gauge::default()
+        .block(Block::default().title(format!("Температура: {:.1}°C", cpu_temp)))
+        .gauge_style(Style::default().fg(temp_color))
+        .ratio(temp_ratio as f64);
+    f.render_widget(temp_gauge, cpu_layout[2]);
+
+    // Frequency gauge
+    let freq_ratio = (cpu.avg_freq_mhz / 4500.0).clamp(0.0, 1.0);
+    let freq_gauge = Gauge::default()
+        .block(Block::default().title(format!("Ср. частота: {:.0} MHz / 4500 MHz", cpu.avg_freq_mhz)))
+        .gauge_style(Style::default().fg(Color::Cyan))
+        .ratio(freq_ratio as f64);
+    f.render_widget(freq_gauge, cpu_layout[3]);
+
+    // Cores sample
+    let core_str = cpu.core_freqs_mhz
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, f)| format!("C{}:{:.0}M", i, f))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cores_p = Paragraph::new(format!("Ядра: {}", core_str))
+        .style(Style::default().fg(Color::DarkGray));
+    f.render_widget(cores_p, cpu_layout[4]);
+
+    // GPU Card
+    let gpu_block = Block::default()
+        .title(" 🎮 ВИДЕОКАРТА (NVIDIA GPU) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Green));
+
+    let gpu_inner = gpu_block.inner(hw_chunks[1]);
+    f.render_widget(gpu_block, hw_chunks[1]);
+
+    if let Some(ref gpu) = app.state.gpu {
+        let gpu_layout = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(2),
+                Constraint::Length(2),
+                Constraint::Length(2),
+                Constraint::Length(2),
+            ])
+            .split(gpu_inner);
+
+        let gpu_line = format!(
+            "{}  |  Загрузка GPU: {}% (VRAM: {}%)",
+            gpu.name, gpu.util_gpu_percent, gpu.util_mem_percent
+        );
+        f.render_widget(Paragraph::new(gpu_line).style(Style::default().fg(Color::White)), gpu_layout[0]);
+
+        // Power gauge
+        let power_ratio = (gpu.power_draw_w / gpu.power_limit_w).clamp(0.0, 1.0);
+        let power_gauge = Gauge::default()
+            .block(Block::default().title(format!(
+                "Питание: {:.1}W / Лимит: {:.0}W (Диапазон: {:.0}-{:.0}W)",
+                gpu.power_draw_w, gpu.power_limit_w, gpu.power_min_limit_w, gpu.power_max_limit_w
+            )))
+            .gauge_style(Style::default().fg(Color::LightGreen))
+            .ratio(power_ratio as f64);
+        f.render_widget(power_gauge, gpu_layout[1]);
+
+        // Temp & Fan line
+        let fan_str = gpu.fan_speed_percent.map(|f| format!("{}%", f)).unwrap_or_else(|| "0% (0dB)".into());
+        let gpu_temp_ratio = (gpu.temperature_c / 90.0).clamp(0.0, 1.0);
+        let gpu_temp_color = if gpu.temperature_c < 55.0 {
+            Color::Green
+        } else if gpu.temperature_c < 75.0 {
+            Color::Yellow
+        } else {
+            Color::Red
+        };
+        let gpu_temp_gauge = Gauge::default()
+            .block(Block::default().title(format!("Температура GPU: {:.1}°C  |  Кулер: {}", gpu.temperature_c, fan_str)))
+            .gauge_style(Style::default().fg(gpu_temp_color))
+            .ratio(gpu_temp_ratio as f64);
+        f.render_widget(gpu_temp_gauge, gpu_layout[2]);
+
+        // VRAM Gauge
+        let vram_used_gb = gpu.memory_used_mb as f32 / 1024.0;
+        let vram_total_gb = gpu.memory_total_mb as f32 / 1024.0;
+        let vram_ratio = (gpu.memory_used_mb as f32 / gpu.memory_total_mb as f32).clamp(0.0, 1.0);
+        let vram_gauge = Gauge::default()
+            .block(Block::default().title(format!("Видеопамять: {:.2} GB / {:.2} GB", vram_used_gb, vram_total_gb)))
+            .gauge_style(Style::default().fg(Color::Magenta))
+            .ratio(vram_ratio as f64);
+        f.render_widget(vram_gauge, gpu_layout[3]);
+
+        // Clocks & persistence
+        let clocks_text = format!(
+            "Частоты: Чип {} MHz, Память {} MHz  |  Persistence: {}",
+            gpu.clock_graphics_mhz,
+            gpu.clock_memory_mhz,
+            if gpu.persistence_mode { "ON" } else { "OFF" }
+        );
+        f.render_widget(Paragraph::new(clocks_text).style(Style::default().fg(Color::DarkGray)), gpu_layout[4]);
+    } else {
+        f.render_widget(
+            Paragraph::new("GPU NVIDIA не обнаружен или драйвер недоступен").style(Style::default().fg(Color::Red)),
+            gpu_inner,
+        );
+    }
+}
+
+fn render_modes(f: &mut Frame, app: &App, area: Rect) {
+    let mode_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(33),
+            Constraint::Percentage(34),
+            Constraint::Percentage(33),
+        ])
+        .split(area);
+
+    let active_mode = app.config.active_mode;
+
+    // Chill Card [1]
+    let is_chill = active_mode == Mode::Chill;
+    let chill_border_style = if is_chill {
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let chill_block = Block::default()
+        .title(if is_chill { " ▶ [1] 🍃 CHILL (АКТИВЕН) " } else { " [1] 🍃 CHILL " })
+        .borders(Borders::ALL)
+        .border_type(if is_chill { BorderType::Double } else { BorderType::Plain })
+        .border_style(chill_border_style);
+
+    let chill_inner = chill_block.inner(mode_chunks[0]);
+    f.render_widget(chill_block, mode_chunks[0]);
+
+    let chill_text = vec![
+        Line::from(Span::styled("• Простой / Видео / Серфинг", Style::default().fg(Color::White))),
+        Line::from(Span::raw("• CPU: powersave (тишина)")),
+        Line::from(Span::raw("• GPU: 123W limit, 0dB кулер")),
+        Line::from(Span::raw("• Холодное железо 35-45°C")),
+    ];
+    f.render_widget(Paragraph::new(chill_text), chill_inner);
+
+    // Active Card [2]
+    let is_active = active_mode == Mode::Active;
+    let active_border_style = if is_active {
+        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let active_block = Block::default()
+        .title(if is_active { " ▶ [2] 🎮 ACTIVE (АКТИВЕН) " } else { " [2] 🎮 ACTIVE " })
+        .borders(Borders::ALL)
+        .border_type(if is_active { BorderType::Double } else { BorderType::Plain })
+        .border_style(active_border_style);
+
+    let active_inner = active_block.inner(mode_chunks[1]);
+    f.render_widget(active_block, mode_chunks[1]);
+
+    let active_text = vec![
+        Line::from(Span::styled("• Баланс / Небольшие игры / Код", Style::default().fg(Color::White))),
+        Line::from(Span::raw("• CPU: авто-буст до 4.47 GHz")),
+        Line::from(Span::raw("• GPU: 130W лимит (плавный FPS)")),
+        Line::from(Span::raw("• Без перегрева и шума вентиляторов")),
+    ];
+    f.render_widget(Paragraph::new(active_text), active_inner);
+
+    // Turbo Card [3]
+    let is_turbo = active_mode == Mode::Turbo;
+    let turbo_border_style = if is_turbo {
+        Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let turbo_block = Block::default()
+        .title(if is_turbo { " ▶ [3] 🚀 TURBO (АКТИВЕН) " } else { " [3] 🚀 TURBO " })
+        .borders(Borders::ALL)
+        .border_type(if is_turbo { BorderType::Double } else { BorderType::Plain })
+        .border_style(turbo_border_style);
+
+    let turbo_inner = turbo_block.inner(mode_chunks[2]);
+    f.render_widget(turbo_block, mode_chunks[2]);
+
+    let turbo_text = vec![
+        Line::from(Span::styled("• Максимальный / ИИ / AAA игры", Style::default().fg(Color::White))),
+        Line::from(Span::raw("• CPU: performance (12 потоков max)")),
+        Line::from(Span::raw("• GPU: 145W полный лимит + boost")),
+        Line::from(Span::raw("• Очистка RAM + Persistence ON")),
+    ];
+    f.render_widget(Paragraph::new(turbo_text), turbo_inner);
+}
+
+fn render_footer(f: &mut Frame, app: &App, area: Rect) {
+    let footer_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray));
+
+    let inner = footer_block.inner(area);
+    f.render_widget(footer_block, area);
+
+    let footer_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    // Memory info
+    let mem = &app.state.memory;
+    let mem_used_gb = mem.used_mb as f32 / 1024.0;
+    let mem_total_gb = mem.total_mb as f32 / 1024.0;
+    let swap_used_gb = mem.swap_used_mb as f32 / 1024.0;
+    let swap_total_gb = mem.swap_total_mb as f32 / 1024.0;
+
+    let mem_line = format!(
+        "💾 ОЗУ: {:.2} GB / {:.2} GB ({:.0}%)  |  SWAP: {:.2} GB / {:.2} GB  |  Доступно: {:.2} GB",
+        mem_used_gb,
+        mem_total_gb,
+        (mem.used_mb as f32 / mem.total_mb.max(1) as f32) * 100.0,
+        swap_used_gb,
+        swap_total_gb,
+        mem.available_mb as f32 / 1024.0
+    );
+    f.render_widget(Paragraph::new(mem_line).style(Style::default().fg(Color::Yellow)), footer_layout[0]);
+
+    // Status / Log message
+    let log_line = Line::from(vec![
+        Span::styled("🔔 Статус: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(&app.log_message, Style::default().fg(Color::White)),
+    ]);
+    f.render_widget(Paragraph::new(log_line), footer_layout[1]);
+
+    // Help hotkeys
+    let hotkeys = Line::from(vec![
+        Span::styled(" [1] ", Style::default().bg(Color::Green).fg(Color::Black)),
+        Span::raw(" Chill  "),
+        Span::styled(" [2] ", Style::default().bg(Color::Blue).fg(Color::Black)),
+        Span::raw(" Active  "),
+        Span::styled(" [3] ", Style::default().bg(Color::Red).fg(Color::Black)),
+        Span::raw(" Turbo  "),
+        Span::styled(" [S] ", Style::default().bg(Color::Cyan).fg(Color::Black)),
+        Span::raw(" Настройка Sudo  "),
+        Span::styled(" [R] ", Style::default().bg(Color::DarkGray).fg(Color::White)),
+        Span::raw(" Обновить  "),
+        Span::styled(" [Q] ", Style::default().bg(Color::DarkGray).fg(Color::White)),
+        Span::raw(" Выход"),
+    ]);
+    f.render_widget(Paragraph::new(hotkeys).wrap(Wrap { trim: true }), footer_layout[2]);
+}
