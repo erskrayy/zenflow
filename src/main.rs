@@ -1,15 +1,20 @@
 pub mod auto;
 pub mod config;
 pub mod hardware;
+pub mod notification;
 pub mod privilege;
+pub mod service;
 pub mod tui;
+pub mod waybar;
 
 use auto::{AutoDecision, AutoEngine};
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
 use config::{Config, Mode};
 use hardware::{ApplyReport, HardwareController};
+use notification::Notifier;
 use privilege::Privilege;
+use service::ServiceManager;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,12 +49,35 @@ enum Commands {
     },
     /// Запустить фоновый демон авто-оптимизации в реальном времени
     Daemon,
+    /// Управление фоновым сервисом systemd (install, start, stop, status)
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Вывод статуса в формате JSON для Waybar
+    Waybar,
+    /// Показать готовые бинды для Hyprland
+    Hyprland,
     /// Показать текущий статус процессора, видеокарты и профиля
     Status,
     /// Запустить интерактивный TUI-дашборд
     Tui,
     /// Настроить права sudo для переключения профилей без ввода пароля
     Setup,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ServiceAction {
+    /// Установить и запустить сервис в systemd user
+    Install,
+    /// Запустить сервис
+    Start,
+    /// Остановить сервис
+    Stop,
+    /// Показать статус сервиса
+    Status,
+    /// Удалить сервис из автозапуска
+    Uninstall,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -98,11 +126,12 @@ fn main() {
         Some(Commands::Chill) => apply_mode(Mode::Chill, &mut config, &config_path),
         Some(Commands::Active) => apply_mode(Mode::Active, &mut config, &config_path),
         Some(Commands::Turbo) => apply_mode(Mode::Turbo, &mut config, &config_path),
-        Some(Commands::Auto) => {
-            apply_mode(Mode::Auto, &mut config, &config_path);
-        }
+        Some(Commands::Auto) => apply_mode(Mode::Auto, &mut config, &config_path),
         Some(Commands::Set { mode }) => apply_mode(mode.into(), &mut config, &config_path),
         Some(Commands::Daemon) => run_daemon(&mut config, &config_path),
+        Some(Commands::Service { action }) => handle_service_action(action),
+        Some(Commands::Waybar) => waybar::output_waybar_json(&config),
+        Some(Commands::Hyprland) => print_hyprland_config(),
         Some(Commands::Status) => print_status(&config),
         Some(Commands::Tui) => {
             if let Err(e) = tui::run_tui(config, config_path) {
@@ -111,7 +140,6 @@ fn main() {
         }
         Some(Commands::Setup) => setup_sudo(),
         None => {
-            // Default action: if stdout is a terminal, launch TUI, otherwise print status
             if std::io::stdout().is_terminal() {
                 if let Err(e) = tui::run_tui(config, config_path) {
                     eprintln!("Ошибка TUI: {}", e);
@@ -123,12 +151,23 @@ fn main() {
     }
 }
 
+fn handle_service_action(action: ServiceAction) {
+    match action {
+        ServiceAction::Install => {
+            let _ = ServiceManager::install();
+        }
+        ServiceAction::Start => ServiceManager::start(),
+        ServiceAction::Stop => ServiceManager::stop(),
+        ServiceAction::Status => ServiceManager::status(),
+        ServiceAction::Uninstall => ServiceManager::uninstall(),
+    }
+}
+
 fn apply_mode(mode: Mode, config: &mut Config, config_path: &Path) {
     if mode == Mode::Auto {
         config.active_mode = Mode::Auto;
         let _ = config.save_to(config_path);
         println!("{}", "🤖 Включен умный Авто-режим (Auto Mode)!".cyan().bold());
-        println!("Система будет автоматически определять запуск игр, ИИ-моделей или простой.");
 
         let controller = HardwareController::new();
         let state = controller.read_state();
@@ -136,7 +175,7 @@ fn apply_mode(mode: Mode, config: &mut Config, config_path: &Path) {
         let decision = auto_engine.evaluate(&state, &config.auto);
         println!("Текущее решение: {} {} ({})", decision.target_mode.icon(), decision.target_mode.to_string().bold(), decision.reason);
 
-        // Apply initial concrete target
+        Notifier::notify_mode_change(Mode::Auto, &format!("Цель: {} ({})", decision.target_mode, decision.reason));
         apply_concrete_mode(decision.target_mode, config, config_path);
         return;
     }
@@ -151,6 +190,7 @@ fn apply_concrete_mode(mode: Mode, config: &mut Config, config_path: &Path) {
         let report = HardwareController::apply_profile(&profile);
         config.active_mode = mode;
         let _ = config.save_to(config_path);
+        Notifier::notify_mode_change(mode, "");
         print_apply_report(&mode, &report);
     } else {
         println!("{}", format!("⚡ Переключение на режим {}...", mode).cyan().bold());
@@ -166,11 +206,12 @@ fn apply_concrete_mode(mode: Mode, config: &mut Config, config_path: &Path) {
             Ok(_) => {
                 config.active_mode = mode;
                 let _ = config.save_to(config_path);
+                Notifier::notify_mode_change(mode, "");
                 println!("{}", format!("✔ Режим {} успешно активирован", mode).green().bold());
             }
             Err(e) => {
                 eprintln!("{}", format!("✖ Не удалось переключить режим: {}", e).red());
-                eprintln!("{}", "Подсказка: запустите 'zenflow setup' для настройки быстрого sudo без пароля".yellow());
+                eprintln!("{}", "Подсказка: выполните 'zenflow setup' для настройки быстрого sudo без пароля".yellow());
             }
         }
     }
@@ -201,6 +242,8 @@ fn run_daemon(config: &mut Config, config_path: &Path) {
                 decision.target_mode.to_string().bold(),
                 decision.reason
             );
+
+            Notifier::notify_mode_change(decision.target_mode, &decision.reason);
 
             let profile = config.get_profile(decision.target_mode).clone();
             if Privilege::is_root() {
@@ -341,4 +384,28 @@ fn setup_sudo() {
         .bold()
     );
     println!("\nПосле этого режимы Chill, Active, Turbo и Auto будут переключаться мгновенно!");
+}
+
+fn print_hyprland_config() {
+    println!("{}", "🪟 Интеграция Zenflow с Hyprland & Waybar".cyan().bold());
+    println!("\n1. Добавьте хоткеи в ~/.config/hypr/hyprland.conf:");
+    println!("{}", "----------------------------------------------------".bright_black());
+    println!("bind = $mainMod, F1, exec, zenflow chill");
+    println!("bind = $mainMod, F2, exec, zenflow active");
+    println!("bind = $mainMod, F3, exec, zenflow turbo");
+    println!("bind = $mainMod, F4, exec, zenflow auto");
+    println!("{}", "----------------------------------------------------".bright_black());
+
+    println!("\n2. Модуль для Waybar (~/.config/waybar/config.jsonc):");
+    println!("{}", "----------------------------------------------------".bright_black());
+    println!(
+        r#""custom/zenflow": {{
+    "exec": "zenflow waybar",
+    "interval": 2,
+    "return-type": "json",
+    "on-click": "alacritty -e zenflow tui",
+    "on-click-right": "zenflow auto"
+}}"#
+    );
+    println!("{}", "----------------------------------------------------".bright_black());
 }
