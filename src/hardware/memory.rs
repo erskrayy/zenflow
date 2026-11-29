@@ -49,11 +49,16 @@ impl MemoryManager {
     }
 
     pub fn trim_caches() -> Result<(), String> {
-        // Compact memory to defragment memory pages
-        let _ = fs::write("/proc/sys/vm/compact_memory", "1");
+        // Compaction is an optional first step, but if requested it must not
+        // be reported as successful when the kernel rejects it.
+        fs::write("/proc/sys/vm/compact_memory", "1")
+            .map_err(|e| format!("Не удалось уплотнить память: {}", e))?;
         // Drop clean pagecache
         if let Err(e) = fs::write("/proc/sys/vm/drop_caches", "3") {
-            return Err(format!("Не удалось сбросить кэш (требуются права root): {}", e));
+            return Err(format!(
+                "Не удалось сбросить кэш (требуются права root): {}",
+                e
+            ));
         }
         Ok(())
     }

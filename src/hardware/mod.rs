@@ -12,6 +12,7 @@ use memory::{MemoryInfo, MemoryManager};
 pub struct HardwareState {
     pub cpu: CpuInfo,
     pub gpu: Option<GpuInfo>,
+    pub gpu_error: Option<String>,
     pub memory: MemoryInfo,
 }
 
@@ -27,6 +28,34 @@ pub struct ApplyReport {
     pub memory_status: Result<String, String>,
 }
 
+impl ApplyReport {
+    pub fn is_success(&self) -> bool {
+        self.cpu_status.is_ok() && self.gpu_status.is_ok() && self.memory_status.is_ok()
+    }
+
+    pub fn into_result(self) -> Result<(), String> {
+        let errors: Vec<_> = [
+            ("CPU", self.cpu_status),
+            ("GPU", self.gpu_status),
+            ("Memory", self.memory_status),
+        ]
+        .into_iter()
+        .filter_map(|(component, status)| status.err().map(|e| format!("{component}: {e}")))
+        .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+impl Default for HardwareController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HardwareController {
     pub fn new() -> Self {
         Self {
@@ -36,93 +65,178 @@ impl HardwareController {
     }
 
     pub fn read_state(&self) -> HardwareState {
+        let (gpu, gpu_error) = match self.gpu_manager.read_info() {
+            Ok(gpu) => (gpu, None),
+            Err(error) => (None, Some(error)),
+        };
         HardwareState {
             cpu: self.cpu_manager.get_info(),
-            gpu: self.gpu_manager.get_info(),
+            gpu,
+            gpu_error,
             memory: MemoryManager::get_info(),
         }
     }
 
     pub fn apply_profile(profile: &ProfileConfig) -> ApplyReport {
-        let is_root = Privilege::is_root();
-
-        // 1. CPU
-        let cpu_status = if !is_root {
-            Err("Требуются права root для смены CPU governor/частот".into())
-        } else {
-            let mut cpu_logs = Vec::new();
-            match CpuManager::set_governor(&profile.cpu_governor) {
-                Ok(_) => cpu_logs.push(format!("Governor: {}", profile.cpu_governor)),
-                Err(e) => cpu_logs.push(format!("Governor error: {}", e)),
-            }
-
-            if let Some(ref epp) = profile.cpu_epp {
-                let _ = CpuManager::set_epp(epp);
-                cpu_logs.push(format!("EPP: {}", epp));
-            }
-
-            let _ = CpuManager::set_max_freq(profile.cpu_max_freq_mhz.map(|mhz| mhz * 1000));
-            if let Some(mhz) = profile.cpu_max_freq_mhz {
-                cpu_logs.push(format!("MaxFreq: {} MHz", mhz));
-            } else {
-                cpu_logs.push("MaxFreq: Dynamic Boost".into());
-            }
-
-            Ok(cpu_logs.join(", "))
-        };
-
-        // 2. GPU
-        let gpu_status = if !GpuManager::new().is_available() {
-            Err("NVIDIA GPU не обнаружен".into())
-        } else if !is_root {
-            Err("Требуются права root для смены лимитов питания GPU".into())
-        } else {
-            let mut gpu_logs = Vec::new();
-
-            if let Some(pl) = profile.gpu_power_limit_w {
-                match GpuManager::set_power_limit(pl) {
-                    Ok(_) => gpu_logs.push(format!("PowerLimit: {}W", pl)),
-                    Err(e) => gpu_logs.push(format!("PL error: {}", e)),
-                }
-            }
-
-            match GpuManager::set_clock_lock(profile.gpu_lock_max_clock_mhz) {
-                Ok(_) => {
-                    if let Some(clock) = profile.gpu_lock_max_clock_mhz {
-                        gpu_logs.push(format!("ClockLock: {} MHz", clock));
-                    } else {
-                        gpu_logs.push("Clocks: Unlocked (Auto-boost)".into());
-                    }
-                }
-                Err(e) => gpu_logs.push(format!("Clocks error: {}", e)),
-            }
-
-            match GpuManager::set_persistence(profile.gpu_persistence) {
-                Ok(_) => gpu_logs.push(format!("Persistence: {}", if profile.gpu_persistence { "ON" } else { "OFF" })),
-                Err(e) => gpu_logs.push(format!("Persistence error: {}", e)),
-            }
-
-            Ok(gpu_logs.join(", "))
-        };
-
-        // 3. Memory
-        let memory_status = if profile.trim_memory {
-            if is_root {
-                match MemoryManager::trim_caches() {
-                    Ok(_) => Ok("Кэш ядра и страницы памяти сжаты/освобождены".into()),
-                    Err(e) => Err(e),
-                }
-            } else {
-                Err("Очистка системного кэша требует прав root".into())
-            }
-        } else {
-            Ok("Память не изменялась (штатный режим)".into())
-        };
-
-        ApplyReport {
-            cpu_status,
-            gpu_status,
-            memory_status,
+        if !Privilege::is_root() {
+            return failed_preflight("Hardware application requires root".into());
         }
+        apply_with(profile, &mut SystemBackend)
+    }
+}
+
+trait Backend {
+    fn preflight(&mut self, profile: &ProfileConfig) -> Result<bool, String>;
+    fn cpu(&mut self, profile: &ProfileConfig) -> Result<(), String>;
+    fn gpu(&mut self, profile: &ProfileConfig) -> Result<(), String>;
+    fn memory(&mut self) -> Result<(), String>;
+}
+
+struct SystemBackend;
+
+impl Backend for SystemBackend {
+    fn preflight(&mut self, profile: &ProfileConfig) -> Result<bool, String> {
+        CpuManager::preflight(profile)?;
+        GpuManager::preflight(profile)
+    }
+    fn cpu(&mut self, profile: &ProfileConfig) -> Result<(), String> {
+        CpuManager::apply_profile(profile)
+    }
+    fn gpu(&mut self, profile: &ProfileConfig) -> Result<(), String> {
+        if let Some(power) = profile.gpu_power_limit_w {
+            GpuManager::set_power_limit(power)?;
+        }
+        GpuManager::set_clock_lock(profile.gpu_lock_max_clock_mhz)?;
+        GpuManager::set_persistence(profile.gpu_persistence)
+    }
+    fn memory(&mut self) -> Result<(), String> {
+        MemoryManager::trim_caches()
+    }
+}
+
+fn failed_preflight(error: String) -> ApplyReport {
+    ApplyReport {
+        cpu_status: Err(format!("Preflight: {error}")),
+        gpu_status: Err("Not attempted".into()),
+        memory_status: Err("Not attempted".into()),
+    }
+}
+
+fn apply_with(profile: &ProfileConfig, backend: &mut impl Backend) -> ApplyReport {
+    let gpu_available = match backend.preflight(profile) {
+        Ok(available) => available,
+        Err(error) => return failed_preflight(error),
+    };
+    let cpu_status = backend
+        .cpu(profile)
+        .map(|_| "Requested governor, EPP and frequency limit written".into());
+    if cpu_status.is_err() {
+        return ApplyReport {
+            cpu_status,
+            gpu_status: Err("Not attempted after CPU failure".into()),
+            memory_status: Err("Not attempted after CPU failure".into()),
+        };
+    }
+    let gpu_status = if gpu_available {
+        backend
+            .gpu(profile)
+            .map(|_| "Requested GPU settings written".into())
+    } else {
+        Ok("Skipped: NVIDIA utility/device unavailable".into())
+    };
+    let memory_status = if gpu_status.is_err() {
+        Err("Not attempted after GPU failure".into())
+    } else if profile.trim_memory {
+        backend
+            .memory()
+            .map(|_| "Requested compaction and cache drop completed".into())
+    } else {
+        Ok("Unchanged (cache trimming disabled)".into())
+    };
+    ApplyReport {
+        cpu_status,
+        gpu_status,
+        memory_status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeBackend {
+        fail: Option<&'static str>,
+        gpu_present: bool,
+        writes: Vec<&'static str>,
+    }
+    impl Backend for FakeBackend {
+        fn preflight(&mut self, _: &ProfileConfig) -> Result<bool, String> {
+            if self.fail == Some("preflight") {
+                Err("invalid device limits".into())
+            } else {
+                Ok(self.gpu_present)
+            }
+        }
+        fn cpu(&mut self, _: &ProfileConfig) -> Result<(), String> {
+            self.perform("cpu")
+        }
+        fn gpu(&mut self, _: &ProfileConfig) -> Result<(), String> {
+            self.perform("gpu")
+        }
+        fn memory(&mut self) -> Result<(), String> {
+            self.perform("memory")
+        }
+    }
+    impl FakeBackend {
+        fn perform(&mut self, name: &'static str) -> Result<(), String> {
+            self.writes.push(name);
+            if self.fail == Some(name) {
+                Err(format!("{name} rejected"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn failed_preflight_performs_no_writes() {
+        let mut backend = FakeBackend {
+            fail: Some("preflight"),
+            ..Default::default()
+        };
+        let report = apply_with(&crate::config::Config::default().active, &mut backend);
+        assert!(!report.is_success());
+        assert!(backend.writes.is_empty());
+    }
+
+    #[test]
+    fn component_errors_fail_the_report_and_stop_later_writes() {
+        let mut profile = crate::config::Config::default().turbo;
+        profile.trim_memory = true; // FakeBackend only: no kernel memory operations.
+        for (fail, expected) in [
+            ("cpu", vec!["cpu"]),
+            ("gpu", vec!["cpu", "gpu"]),
+            ("memory", vec!["cpu", "gpu", "memory"]),
+        ] {
+            let mut backend = FakeBackend {
+                fail: Some(fail),
+                gpu_present: true,
+                ..Default::default()
+            };
+            let report = apply_with(&profile, &mut backend);
+            assert!(!report.is_success());
+            assert!(report.into_result().unwrap_err().contains("rejected"));
+            assert_eq!(backend.writes, expected);
+        }
+    }
+
+    #[test]
+    fn absent_nvidia_is_explicitly_skipped_for_cpu_only_operation() {
+        let mut backend = FakeBackend::default();
+        let report = apply_with(&crate::config::Config::default().active, &mut backend);
+        assert!(report.is_success());
+        assert!(report.gpu_status.as_ref().unwrap().contains("Skipped"));
+        assert_eq!(backend.writes, vec!["cpu"]);
     }
 }

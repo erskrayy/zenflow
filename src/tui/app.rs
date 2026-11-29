@@ -1,9 +1,9 @@
 use crate::auto::{AutoDecision, AutoEngine};
-use crate::config::{Config, Mode};
+use crate::config::{ApplicationLock, Config, Mode};
 use crate::hardware::{ApplyReport, HardwareController, HardwareState};
 use crate::privilege::Privilege;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct App {
     pub config: Config,
@@ -15,10 +15,10 @@ pub struct App {
     pub log_message: String,
     pub log_time: Option<Instant>,
     pub should_quit: bool,
-    pub is_sudo_available: bool,
     pub auto_engine: AutoEngine,
     pub auto_effective_mode: Mode,
     pub auto_reason: String,
+    retry_after: Instant,
 }
 
 impl App {
@@ -26,11 +26,10 @@ impl App {
         let controller = HardwareController::new();
         let state = controller.read_state();
         let is_root = Privilege::is_root();
-        let is_sudo_available = is_root || Privilege::can_sudo_without_password();
         let initial_mode = config.active_mode;
         let auto_engine = AutoEngine::new(initial_mode);
 
-        let mut app = Self {
+        Self {
             config,
             config_path,
             controller,
@@ -40,22 +39,43 @@ impl App {
             log_message: "Готов к работе. [1/2/3/4] для выбора режима.".into(),
             log_time: Some(Instant::now()),
             should_quit: false,
-            is_sudo_available,
             auto_engine,
-            auto_effective_mode: if initial_mode.is_concrete() { initial_mode } else { Mode::Active },
+            auto_effective_mode: if initial_mode.is_concrete() {
+                initial_mode
+            } else {
+                Mode::Active
+            },
             auto_reason: "Инициализация...".into(),
-        };
-
-        if app.config.active_mode == Mode::Auto {
-            app.tick_auto();
+            retry_after: Instant::now(),
         }
-
-        app
     }
 
     pub fn on_tick(&mut self) {
         self.state = self.controller.read_state();
-
+        let _application_lock = if self.is_root {
+            match ApplicationLock::acquire(&self.config_path) {
+                Ok(lock) => Some(lock),
+                Err(e) => {
+                    self.set_log(format!("Application busy or lock unavailable: {e}"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        match Config::load_from(&self.config_path) {
+            Ok(config) => {
+                if config != self.config {
+                    self.auto_engine = AutoEngine::new(config.active_mode);
+                    self.retry_after = Instant::now();
+                }
+                self.config = config;
+            }
+            Err(e) => {
+                self.set_log(format!("Настройки не загружены, применение пропущено: {e}"));
+                return;
+            }
+        }
         if self.config.active_mode == Mode::Auto {
             self.tick_auto();
         }
@@ -65,70 +85,84 @@ impl App {
         let decision: AutoDecision = self.auto_engine.evaluate(&self.state, &self.config.auto);
         self.auto_reason = decision.reason.clone();
 
-        if decision.changed || self.auto_effective_mode != decision.target_mode {
-            self.auto_effective_mode = decision.target_mode;
-            self.apply_concrete_mode(decision.target_mode, true, &decision.reason);
+        self.auto_effective_mode = decision.target_mode;
+        if decision.changed && self.is_root && Instant::now() >= self.retry_after {
+            match self.apply_concrete_mode(decision.target_mode, true, &decision.reason) {
+                Ok(()) => self.auto_engine.mark_applied(decision.target_mode),
+                Err(e) => {
+                    self.set_log(e);
+                    self.retry_after = Instant::now() + Duration::from_secs(30);
+                }
+            }
         }
     }
 
     pub fn switch_mode(&mut self, mode: Mode) {
-        if self.config.active_mode == mode && mode != Mode::Auto {
-            self.set_log(format!("Режим {} уже активен", mode));
+        if !self.is_root {
+            self.set_log("Monitor only: applying a profile requires a root-owned installation; see 'zenflow setup'.".into());
             return;
         }
-
-        self.config.active_mode = mode;
-        let _ = self.config.save_to(&self.config_path);
-
-        if mode == Mode::Auto {
-            self.set_log("🤖 Включен Умный Авто-режим! Анализирую процессы...".into());
-            self.tick_auto();
+        let _application_lock = match ApplicationLock::acquire(&self.config_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                self.set_log(format!("Cannot lock application: {e}"));
+                return;
+            }
+        };
+        match Config::load_from(&self.config_path) {
+            Ok(config) => self.config = config,
+            Err(e) => {
+                self.set_log(e);
+                return;
+            }
+        }
+        let target = if mode == Mode::Auto {
+            if let Some(error) = &self.state.gpu_error {
+                self.set_log(format!("Auto paused: GPU telemetry unavailable ({error})"));
+                return;
+            }
+            self.auto_engine = AutoEngine::new(Mode::Active);
+            self.auto_engine
+                .evaluate(&self.state, &self.config.auto)
+                .target_mode
         } else {
-            self.apply_concrete_mode(mode, false, "");
+            mode
+        };
+        if let Err(e) = self.apply_concrete_mode(target, mode == Mode::Auto, "") {
+            self.set_log(e);
+            return;
+        }
+        let mut updated = self.config.clone();
+        updated.active_mode = mode;
+        match updated.save_to(&self.config_path) {
+            Ok(()) => {
+                self.config = updated;
+                self.auto_effective_mode = target;
+                self.auto_engine.mark_applied(target);
+                self.retry_after = Instant::now();
+            }
+            Err(e) => self.set_log(format!("Profile applied, but selection was not saved: {e}")),
         }
     }
 
-    fn apply_concrete_mode(&mut self, mode: Mode, is_auto: bool, reason: &str) {
-        let profile = self.config.get_profile(mode).clone();
-
+    fn apply_concrete_mode(
+        &mut self,
+        mode: Mode,
+        is_auto: bool,
+        reason: &str,
+    ) -> Result<(), String> {
         if !self.is_root {
-            if self.is_sudo_available {
-                let mode_str = match mode {
-                    Mode::Chill => "chill",
-                    Mode::Active => "active",
-                    Mode::Turbo => "turbo",
-                    Mode::Auto => "active",
-                };
-                match Privilege::run_with_sudo(&["--apply-internal", mode_str]) {
-                    Ok(_) => {
-                        let prefix = if is_auto { "🤖 AUTO -> " } else { "" };
-                        let extra = if !reason.is_empty() { format!(" ({})", reason) } else { String::new() };
-                        self.set_log(format!("{}{} Активирован режим {}{}", prefix, mode.icon(), mode, extra));
-                        self.state = self.controller.read_state();
-                    }
-                    Err(e) => {
-                        self.set_log(format!("Ошибка применения через sudo: {}", e));
-                    }
-                }
-            } else {
-                self.set_log("Требуются права root! Запустите: sudo zenflow или нажмите [S]".into());
-            }
-        } else {
-            let report: ApplyReport = HardwareController::apply_profile(&profile);
-            let prefix = if is_auto { "🤖 AUTO -> " } else { "" };
-            let extra = if !reason.is_empty() { format!(" [{}]", reason) } else { String::new() };
-
-            let mut msgs = Vec::new();
-            if let Ok(s) = report.cpu_status {
-                msgs.push(format!("CPU: {}", s));
-            }
-            if let Ok(s) = report.gpu_status {
-                msgs.push(format!("GPU: {}", s));
-            }
-
-            self.set_log(format!("{}{} Режим {}{} : {}", prefix, mode.icon(), mode, extra, msgs.join(" | ")));
-            self.state = self.controller.read_state();
+            return Err("Monitor only: automatic privilege escalation is disabled".into());
         }
+        self.config.validate()?;
+        let report: ApplyReport = HardwareController::apply_profile(self.config.get_profile(mode));
+        self.state = self.controller.read_state();
+        report
+            .into_result()
+            .map_err(|e| format!("Profile failed; settings may be partially changed: {e}"))?;
+        let prefix = if is_auto { "AUTO: " } else { "" };
+        self.set_log(format!("{prefix}Applied {mode}. {reason}"));
+        Ok(())
     }
 
     pub fn set_log(&mut self, msg: String) {

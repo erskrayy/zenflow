@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -9,6 +13,94 @@ pub enum Mode {
     Active,
     Turbo,
     Auto,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_intervals_are_rejected_before_saving() {
+        let mut config = Config::default();
+        config.auto.poll_interval_secs = 0;
+        // A validation failure must precede any attempt to create this path.
+        let error = config
+            .save_to(Path::new("/dev/null/zenflow-test.toml"))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn overflowed_frequency_is_rejected_before_saving() {
+        let mut config = Config::default();
+        config.chill.cpu_max_freq_mhz = Some(u32::MAX);
+        let error = config
+            .save_to(Path::new("/dev/null/zenflow-test.toml"))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn automatic_profiles_do_not_clear_system_caches_by_default() {
+        let config = Config::default();
+        assert!(!config.chill.trim_memory);
+        assert!(!config.active.trim_memory);
+        assert!(!config.turbo.trim_memory);
+    }
+
+    #[test]
+    fn malformed_file_is_never_replaced_with_defaults() {
+        if crate::privilege::Privilege::is_root() {
+            return;
+        }
+        let path =
+            std::env::temp_dir().join(format!("zenflow-invalid-{}.toml", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"[invalid configuration\n").unwrap();
+        drop(file);
+        assert!(Config::load_from(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"[invalid configuration\n");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn invalid_threshold_order_is_rejected() {
+        let mut config = Config::default();
+        config.auto.chill_cpu_util = config.auto.turbo_cpu_util;
+        assert!(config.validate().is_err());
+        config = Config::default();
+        config.auto.turbo_gpu_util = 101;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn applying_instances_cannot_interleave_on_the_same_configuration() {
+        if crate::privilege::Privilege::is_root() {
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!("zenflow-lock-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let first = ApplicationLock::acquire(&path).unwrap();
+        assert!(ApplicationLock::acquire(&path).is_err());
+        drop(first);
+        let second = ApplicationLock::acquire(&path).unwrap();
+        drop(second);
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn privileged_configuration_rejects_a_world_writable_ancestor() {
+        // Read-only permission check; this path is never created or opened.
+        let error = Config::check_protected_path(Path::new("/tmp/zenflow-untrusted/config.toml"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 }
 
 impl std::fmt::Display for Mode {
@@ -34,9 +126,9 @@ impl Mode {
 
     pub fn description(&self) -> &'static str {
         match self {
-            Mode::Chill => "Тихий режим: холодное железо, минимальные обороты кулеров",
-            Mode::Active => "Сбалансированный: легкие игры, работа, плавный буст",
-            Mode::Turbo => "Максимальный: разгон, ИИ-инференс, тяжелые игры без фризов",
+            Mode::Chill => "Профиль сниженных лимитов CPU/GPU",
+            Mode::Active => "Сбалансированный профиль CPU/GPU",
+            Mode::Turbo => "Профиль повышенных лимитов CPU/GPU",
             Mode::Auto => "Умный авто-режим: автоматический выбор под запущенные задачи",
         }
     }
@@ -46,7 +138,7 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     pub description: String,
     pub cpu_governor: String,
@@ -58,7 +150,7 @@ pub struct ProfileConfig {
     pub trim_memory: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoConfig {
     pub poll_interval_secs: u64,
     pub downscale_delay_secs: u64,
@@ -81,7 +173,7 @@ impl Default for AutoConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub active_mode: Mode,
     pub refresh_interval_ms: u64,
@@ -90,6 +182,54 @@ pub struct Config {
     pub turbo: ProfileConfig,
     #[serde(default)]
     pub auto: AutoConfig,
+}
+
+/// Advisory lock covering configuration reload, hardware application and selection
+/// persistence together. Every applying entry point uses this same protected path.
+pub struct ApplicationLock(fs::File);
+
+impl ApplicationLock {
+    pub fn acquire(config_path: &Path) -> io::Result<Self> {
+        let path = config_path.with_extension("lock");
+        if crate::privilege::Privilege::is_root() {
+            Config::check_protected_path(&path)?;
+        }
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing configuration directory",
+            )
+        })?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        if crate::privilege::Privilege::is_root() {
+            Config::check_protected_path(&path)?;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ApplicationLock {
+    fn drop(&mut self) {
+        // Closing the descriptor also releases the lock; explicitly unlock it so
+        // the lifetime remains clear even if ownership changes later.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 impl Default for Config {
@@ -125,7 +265,7 @@ impl Default for Config {
                 gpu_power_limit_w: Some(145),
                 gpu_lock_max_clock_mhz: None,
                 gpu_persistence: true,
-                trim_memory: true,
+                trim_memory: false,
             },
             auto: AutoConfig::default(),
         }
@@ -134,32 +274,145 @@ impl Default for Config {
 
 impl Config {
     pub fn config_path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(".config").join("zenflow").join("config.toml")
+        if crate::privilege::Privilege::is_root() {
+            return PathBuf::from("/etc/zenflow/config.toml");
+        }
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
+                    .join(".config")
+            });
+        base.join("zenflow/config.toml")
     }
 
-    pub fn load_or_create() -> (Self, PathBuf) {
+    pub fn load_or_create() -> Result<(Self, PathBuf), String> {
         let path = Self::config_path();
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(cfg) = toml::from_str::<Config>(&content) {
-                    return (cfg, path);
+        Self::load_from(&path).map(|config| (config, path))
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        if crate::privilege::Privilege::is_root() {
+            Self::check_protected_path(path).map_err(|e| e.to_string())?;
+        }
+        let config = match fs::read_to_string(path) {
+            Ok(content) => toml::from_str::<Config>(&content)
+                .map_err(|e| format!("Invalid configuration {}: {e}", path.display()))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn check_protected_path(path: &Path) -> io::Result<()> {
+        for ancestor in path.ancestors() {
+            match fs::symlink_metadata(ancestor) {
+                Ok(meta)
+                    if meta.file_type().is_symlink()
+                        || meta.uid() != 0
+                        || meta.mode() & 0o022 != 0 =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Privileged configuration must be root-owned, without symlinks or group/world writes: {}",
+                            ancestor.display()
+                        ),
+                    ));
                 }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
-
-        let default_cfg = Config::default();
-        let _ = default_cfg.save_to(&path);
-        (default_cfg, path)
+        Ok(())
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    pub fn validate(&self) -> Result<(), String> {
+        if !(50..=60_000).contains(&self.refresh_interval_ms)
+            || !(1..=3600).contains(&self.auto.poll_interval_secs)
+            || !(1..=86_400).contains(&self.auto.downscale_delay_secs)
+        {
+            return Err("Invalid refresh/poll/downscale interval (refresh 50..60000 ms, poll 1..3600 s, downscale 1..86400 s)".into());
         }
-        let content = toml::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, content)
+        let auto = &self.auto;
+        if auto.turbo_gpu_util > 100
+            || auto.turbo_cpu_util > 100
+            || auto.chill_gpu_util >= auto.turbo_gpu_util
+            || auto.chill_cpu_util >= auto.turbo_cpu_util
+        {
+            return Err("Auto utilization thresholds must be 0..100 with chill below turbo".into());
+        }
+        for profile in [&self.chill, &self.active, &self.turbo] {
+            let valid_token = |value: &str| {
+                !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            };
+            if !valid_token(&profile.cpu_governor)
+                || profile
+                    .cpu_epp
+                    .as_deref()
+                    .is_some_and(|epp| !valid_token(epp))
+                || profile
+                    .cpu_max_freq_mhz
+                    .is_some_and(|mhz| mhz == 0 || mhz.checked_mul(1000).is_none())
+                || profile.gpu_power_limit_w == Some(0)
+                || profile.gpu_lock_max_clock_mhz.is_some_and(|mhz| mhz < 210)
+            {
+                return Err("Invalid CPU/GPU profile value".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        self.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if crate::privilege::Privilege::is_root() {
+            Self::check_protected_path(path)?;
+        }
+        if let Some(parent) = path.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        if crate::privilege::Privilege::is_root() {
+            Self::check_protected_path(path)?;
+        }
+        let content = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing configuration file name",
+            )
+        })?;
+        let temp = path.with_file_name(format!(
+            ".{}.{}-{}.tmp",
+            name.to_string_lossy(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let result = (|| {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 
     pub fn get_profile(&self, mode: Mode) -> &ProfileConfig {

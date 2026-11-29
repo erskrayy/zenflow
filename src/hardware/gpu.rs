@@ -1,4 +1,9 @@
-use std::process::Command;
+use crate::config::ProfileConfig;
+use crate::privilege::Privilege;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
@@ -19,109 +24,255 @@ pub struct GpuInfo {
 }
 
 pub struct GpuManager {
-    has_nvidia_smi: bool,
+    executable: Option<PathBuf>,
+}
+
+impl Default for GpuManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GpuManager {
     pub fn new() -> Self {
-        let has_nvidia_smi = which::which("nvidia-smi").is_ok();
-        Self { has_nvidia_smi }
+        let executable = if Privilege::is_root() {
+            // Root never resolves executable names through the caller's PATH.
+            let path = Path::new("/usr/bin/nvidia-smi");
+            trusted_executable(path).ok()
+        } else {
+            which::which("nvidia-smi").ok()
+        };
+        Self { executable }
     }
 
     pub fn is_available(&self) -> bool {
-        self.has_nvidia_smi
+        self.executable.is_some()
+    }
+
+    fn command(&self, args: &[&str]) -> Result<Output, String> {
+        let executable = self
+            .executable
+            .as_ref()
+            .ok_or("NVIDIA executable unavailable")?;
+        if Privilege::is_root() {
+            trusted_executable(executable)?;
+        }
+        let output = Command::new(executable)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .args(args)
+            .output()
+            .map_err(|e| format!("Cannot execute NVIDIA utility: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("NVIDIA command failed with {}", output.status));
+        }
+        Ok(output)
+    }
+
+    pub fn read_info(&self) -> Result<Option<GpuInfo>, String> {
+        self.check_resolution()?;
+        if !self.is_available() {
+            return Ok(None);
+        }
+        let output = self.command(&[
+            "--id=0",
+            "--query-gpu=name,temperature.gpu,fan.speed,power.draw,power.limit,power.min_limit,power.max_limit,utilization.gpu,utilization.memory,memory.used,memory.total,clocks.current.graphics,clocks.current.memory,persistence_mode",
+            "--format=csv,noheader,nounits",
+        ])?;
+        let text =
+            std::str::from_utf8(&output.stdout).map_err(|_| "Invalid NVIDIA output encoding")?;
+        parse_info(text).map(Some)
     }
 
     pub fn get_info(&self) -> Option<GpuInfo> {
-        if !self.has_nvidia_smi {
-            return None;
+        self.read_info().ok().flatten()
+    }
+
+    pub fn preflight(profile: &ProfileConfig) -> Result<bool, String> {
+        let manager = Self::new();
+        manager.check_resolution()?;
+        if !manager.is_available() {
+            return Ok(false);
         }
+        let output = manager.command(&[
+            "--id=0",
+            "--query-gpu=power.min_limit,power.max_limit,clocks.max.graphics",
+            "--format=csv,noheader,nounits",
+        ])?;
+        let text =
+            std::str::from_utf8(&output.stdout).map_err(|_| "Invalid NVIDIA limit encoding")?;
+        validate_limits(text, profile)?;
+        Ok(true)
+    }
 
-        let output = Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=name,temperature.gpu,fan.speed,power.draw,power.limit,power.min_limit,power.max_limit,utilization.gpu,utilization.memory,memory.used,memory.total,clocks.current.graphics,clocks.current.memory,persistence_mode",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
+    fn check_resolution(&self) -> Result<(), String> {
+        if Privilege::is_root()
+            && self.executable.is_none()
+            && fs::symlink_metadata("/usr/bin/nvidia-smi").is_ok()
+        {
+            return Err("NVIDIA utility failed trusted executable validation".into());
         }
-
-        let text = String::from_utf8_lossy(&output.stdout);
-        let first_line = text.lines().next()?;
-        let parts: Vec<&str> = first_line.split(',').map(|s| s.trim()).collect();
-
-        if parts.len() < 14 {
-            return None;
-        }
-
-        Some(GpuInfo {
-            name: parts[0].to_string(),
-            temperature_c: parts[1].parse::<f32>().unwrap_or(0.0),
-            fan_speed_percent: parts[2].parse::<u32>().ok(),
-            power_draw_w: parts[3].parse::<f32>().unwrap_or(0.0),
-            power_limit_w: parts[4].parse::<f32>().unwrap_or(145.0),
-            power_min_limit_w: parts[5].parse::<f32>().unwrap_or(123.0),
-            power_max_limit_w: parts[6].parse::<f32>().unwrap_or(145.0),
-            util_gpu_percent: parts[7].parse::<u32>().unwrap_or(0),
-            util_mem_percent: parts[8].parse::<u32>().unwrap_or(0),
-            memory_used_mb: parts[9].parse::<u32>().unwrap_or(0),
-            memory_total_mb: parts[10].parse::<u32>().unwrap_or(8192),
-            clock_graphics_mhz: parts[11].parse::<u32>().unwrap_or(0),
-            clock_memory_mhz: parts[12].parse::<u32>().unwrap_or(0),
-            persistence_mode: parts[13].eq_ignore_ascii_case("enabled"),
-        })
+        Ok(())
     }
 
     pub fn set_power_limit(limit_w: u32) -> Result<(), String> {
-        let output = Command::new("nvidia-smi")
-            .args(["-pl", &limit_w.to_string()])
-            .output()
-            .map_err(|e| format!("Не удалось запустить nvidia-smi: {}", e))?;
-
-        if output.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let out = String::from_utf8_lossy(&output.stdout);
-            Err(format!("{}{}", err.trim(), out.trim()))
-        }
+        Self::new()
+            .command(&["--id=0", "-pl", &limit_w.to_string()])
+            .map(|_| ())
     }
 
     pub fn set_clock_lock(max_mhz: Option<u32>) -> Result<(), String> {
-        let output = match max_mhz {
-            Some(max) => Command::new("nvidia-smi")
-                .args(["-lgc", &format!("210,{}", max)])
-                .output(),
-            None => Command::new("nvidia-smi")
-                .args(["-rgc"])
-                .output(),
-        }.map_err(|e| format!("Не удалось выполнить команду фиксации частот: {}", e))?;
-
-        if output.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let out = String::from_utf8_lossy(&output.stdout);
-            Err(format!("{}{}", err.trim(), out.trim()))
+        let manager = Self::new();
+        match max_mhz {
+            Some(max) => manager.command(&["--id=0", "-lgc", &format!("210,{max}")]),
+            None => manager.command(&["--id=0", "-rgc"]),
         }
+        .map(|_| ())
     }
 
     pub fn set_persistence(enabled: bool) -> Result<(), String> {
-        let flag = if enabled { "1" } else { "0" };
-        let output = Command::new("nvidia-smi")
-            .args(["-pm", flag])
-            .output()
-            .map_err(|e| format!("Не удалось запустить nvidia-smi: {}", e))?;
+        Self::new()
+            .command(&["--id=0", "-pm", if enabled { "1" } else { "0" }])
+            .map(|_| ())
+    }
+}
 
-        if output.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let out = String::from_utf8_lossy(&output.stdout);
-            Err(format!("{}{}", err.trim(), out.trim()))
+fn trusted_executable(path: &Path) -> Result<PathBuf, String> {
+    let resolved =
+        fs::canonicalize(path).map_err(|e| format!("Trusted NVIDIA utility unavailable: {e}"))?;
+    for ancestor in resolved.ancestors() {
+        let meta = fs::metadata(ancestor).map_err(|e| e.to_string())?;
+        if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(
+                "NVIDIA executable and ancestors must be root-owned and not group/world writable"
+                    .into(),
+            );
         }
+    }
+    let meta = fs::metadata(&resolved).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.mode() & 0o111 == 0 {
+        return Err("NVIDIA path is not executable".into());
+    }
+    Ok(resolved)
+}
+
+fn number(text: &str) -> Result<f32, String> {
+    let value: f32 = text
+        .parse()
+        .map_err(|_| "Unavailable NVIDIA numeric reading")?;
+    if !value.is_finite() || value < 0.0 {
+        return Err("Invalid NVIDIA numeric reading".into());
+    }
+    Ok(value)
+}
+
+fn parse_info(text: &str) -> Result<GpuInfo, String> {
+    let fields: Vec<_> = text
+        .lines()
+        .next()
+        .ok_or("Missing NVIDIA record")?
+        .split(',')
+        .map(str::trim)
+        .collect();
+    if fields.len() != 14 || fields[0].is_empty() {
+        return Err("Malformed NVIDIA record".into());
+    }
+    let uint = |i: usize| {
+        fields[i]
+            .parse::<u32>()
+            .map_err(|_| format!("Unavailable NVIDIA field {i}"))
+    };
+    let info = GpuInfo {
+        name: fields[0].into(),
+        temperature_c: number(fields[1])?,
+        fan_speed_percent: fields[2].parse().ok(),
+        power_draw_w: number(fields[3])?,
+        power_limit_w: number(fields[4])?,
+        power_min_limit_w: number(fields[5])?,
+        power_max_limit_w: number(fields[6])?,
+        util_gpu_percent: uint(7)?,
+        util_mem_percent: uint(8)?,
+        memory_used_mb: uint(9)?,
+        memory_total_mb: uint(10)?,
+        clock_graphics_mhz: uint(11)?,
+        clock_memory_mhz: uint(12)?,
+        persistence_mode: match fields[13] {
+            "Enabled" | "enabled" => true,
+            "Disabled" | "disabled" => false,
+            _ => return Err("Unavailable NVIDIA persistence state".into()),
+        },
+    };
+    if info.temperature_c > 150.0
+        || info.fan_speed_percent.is_some_and(|v| v > 100)
+        || info.util_gpu_percent > 100
+        || info.util_mem_percent > 100
+        || info.power_limit_w <= 0.0
+        || info.power_min_limit_w > info.power_limit_w
+        || info.power_limit_w > info.power_max_limit_w
+        || info.memory_total_mb == 0
+        || info.memory_used_mb > info.memory_total_mb
+    {
+        return Err("Out-of-range NVIDIA telemetry".into());
+    }
+    Ok(info)
+}
+
+fn validate_limits(text: &str, profile: &ProfileConfig) -> Result<(), String> {
+    let fields: Vec<_> = text.trim().split(',').map(str::trim).collect();
+    if fields.len() != 3 {
+        return Err("Malformed NVIDIA limits".into());
+    }
+    let (min, max, clock) = (number(fields[0])?, number(fields[1])?, number(fields[2])?);
+    if min <= 0.0 || max < min || clock < 210.0 {
+        return Err("Invalid NVIDIA device limits".into());
+    }
+    if profile
+        .gpu_power_limit_w
+        .is_some_and(|p| (p as f32) < min || (p as f32) > max)
+        || profile
+            .gpu_lock_max_clock_mhz
+            .is_some_and(|c| c < 210 || c as f32 > clock)
+    {
+        return Err("Requested GPU settings exceed device limits".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const VALID: &str =
+        "Fixture GPU, 40, N/A, 25.5, 130, 100, 145, 10, 4, 512, 8192, 210, 405, Disabled";
+
+    #[test]
+    fn missing_fan_is_unknown_but_required_values_are_measured() {
+        let info = parse_info(VALID).unwrap();
+        assert_eq!(info.fan_speed_percent, None);
+        assert_eq!(info.power_limit_w, 130.0);
+    }
+
+    #[test]
+    fn malformed_or_nonfinite_readings_are_rejected() {
+        for bad in [
+            VALID.replace("25.5", "N/A"),
+            VALID.replace("25.5", "NaN"),
+            VALID.replace("25.5", "inf"),
+            VALID.replace(", 10,", ", 101,"),
+            "missing,fields".into(),
+        ] {
+            assert!(parse_info(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_gpu_requests_fail_preflight() {
+        let mut profile = crate::config::Config::default().active;
+        assert!(validate_limits("100, 145, 3000", &profile).is_ok());
+        profile.gpu_power_limit_w = Some(146);
+        assert!(validate_limits("100, 145, 3000", &profile).is_err());
+        profile.gpu_power_limit_w = Some(130);
+        profile.gpu_lock_max_clock_mhz = Some(3001);
+        assert!(validate_limits("100, 145, 3000", &profile).is_err());
     }
 }
