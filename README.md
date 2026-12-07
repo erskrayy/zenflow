@@ -7,22 +7,21 @@ NVIDIA device's supported power range. Existing profiles are preserved on upgrad
 
 ## Release installation
 
-The installer and release workflow are prepared locally; no public repository or
-release URL has been configured in this checkout yet. In the examples below,
-`OWNER/REPO` is an explicit placeholder for the repository that publishes Zenflow.
-These commands become usable only after that repository has a release.
+The development prerelease is `v0.1.0-dev.1` in
+[`erskrayy/zenflow`](https://github.com/erskrayy/zenflow/releases/tag/v0.1.0-dev.1).
+Use the pinned tag below: GitHub's `releases/latest` endpoint excludes prereleases.
+This is an early development build; review the hardware support and limitations below.
 
 ```sh
-curl -fsSLo install-zenflow.sh https://github.com/OWNER/REPO/releases/latest/download/install.sh
+curl -fsSLo install-zenflow.sh https://github.com/erskrayy/zenflow/releases/download/v0.1.0-dev.1/install.sh
 less install-zenflow.sh
-bash install-zenflow.sh --repo OWNER/REPO
+bash install-zenflow.sh --repo erskrayy/zenflow --version v0.1.0-dev.1
 ```
 
-For a pinned release, use `releases/download/v0.1.0/install.sh` and pass
-`--version v0.1.0`. The one-line form, after reviewing/trusting the publisher, is:
+The one-line form, after reviewing/trusting the publisher, is:
 
 ```sh
-curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install.sh | bash -s -- --repo OWNER/REPO
+curl -fsSL https://github.com/erskrayy/zenflow/releases/download/v0.1.0-dev.1/install.sh | bash -s -- --repo erskrayy/zenflow --version v0.1.0-dev.1
 ```
 
 The bootstrap downloads a ready-made `x86_64-unknown-linux-musl` package and checks
@@ -91,7 +90,7 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl
 python3 -I -B scripts/package-release.py \
   --binary target/x86_64-unknown-linux-musl/release/zenflow \
-  --version v0.1.0 --output dist
+  --version v0.1.0-dev.1 --output dist
 (cd dist && sha256sum -c SHA256SUMS)
 ```
 
@@ -100,6 +99,8 @@ builds the static target and uploads `install.sh`, `SHA256SUMS` and the package
 when an explicitly pushed version tag matches `Cargo.toml`. Local HTTP-fixture
 tests cover downloading, checksum rejection, unsafe archives and staged repeated
 installation without root or changes to real hardware.
+Tags with a prerelease suffix, such as `-dev.1`, are published as GitHub prereleases
+and are not marked as the latest stable release.
 
 **Changing profiles changes system hardware settings.** This project does not
 guarantee performance, temperature, noise, fan-stop behavior, or freedom from
