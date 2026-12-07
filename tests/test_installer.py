@@ -1,0 +1,186 @@
+"""Exercise the real download/extraction/install path with a local HTTP release."""
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from unittest import TestCase
+import hashlib
+import io
+import os
+import subprocess
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSET = "zenflow-x86_64-unknown-linux-musl.tar.gz"
+CONFIG = 'active_mode = "active"\nrefresh_interval_ms = 1000\n[chill]\ncpu_governor = "powersave"\n[active]\ncpu_governor = "powersave"\n[turbo]\ncpu_governor = "performance"\n'
+
+
+class QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+class InstallerTests(TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.release = self.base / "web/test/zenflow/releases/download/v0.1.0"
+        self.release.mkdir(parents=True)
+        self.dest = self.base / "download"
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(self.base / "web")))
+        self.thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def package(self):
+        self.assertTrue((ROOT / "scripts/package-release.py").is_file(), "release packager is missing")
+        binary = self.base / "zenflow"
+        binary.write_text("#!/bin/sh\nif [ \"$1\" = generate-config ]; then\ncat <<'CONFIG'\n" + CONFIG + "CONFIG\nelse echo 'zenflow 0.1.0'; fi\n")
+        binary.chmod(0o755)
+        result = subprocess.run(["python3", "-I", "-B", str(ROOT / "scripts/package-release.py"), "--binary", str(binary), "--output", str(self.release), "--version", "v0.1.0", "--allow-test-fixture"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_release_packager_rejects_non_elf_binaries_by_default(self):
+        binary = self.base / "fake-zenflow"
+        binary.write_text("#!/bin/sh\necho fixture\n")
+        result = subprocess.run(["python3", "-I", "-B", str(ROOT / "scripts/package-release.py"), "--binary", str(binary), "--output", str(self.release), "--version", "v0.1.0"], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.release / ASSET).exists())
+
+    def test_release_packager_rejects_dynamic_linux_binaries(self):
+        result = subprocess.run(["python3", "-I", "-B", str(ROOT / "scripts/package-release.py"), "--binary", "/usr/bin/python3", "--output", str(self.release), "--version", "v0.1.0"], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.release / ASSET).exists())
+
+    def run_installer(self, extra=(), env=None):
+        command = ["/bin/bash", str(ROOT / "install.sh"), "--repo", "test/zenflow", "--version", "v0.1.0", "--base-url", f"http://127.0.0.1:{self.server.server_port}", "--allow-http", "--download-only", str(self.dest), *extra]
+        return subprocess.run(command, capture_output=True, text=True, timeout=15, env=env)
+
+    def test_download_verified_payload_over_local_http(self):
+        self.package()
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.dest / "zenflow").is_file())
+        self.assertTrue((self.dest / "install-system.py").is_file())
+
+    def test_bad_checksum_fails_without_extracting(self):
+        self.package()
+        (self.release / "SHA256SUMS").write_text("0" * 64 + "  " + ASSET + "\n")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.dest.exists())
+        self.assertIn("checksum", result.stderr.lower())
+
+    def test_traversal_archive_is_rejected_even_with_valid_checksum(self):
+        self.package()
+        archive = self.release / ASSET
+        with tarfile.open(archive) as tar:
+            entries = [(member, tar.extractfile(member).read()) for member in tar.getmembers()]
+        with tarfile.open(archive, "w:gz") as tar:
+            for member, data in entries:
+                tar.addfile(member, io.BytesIO(data))
+            member = tarfile.TarInfo("../escape")
+            member.size = 4
+            tar.addfile(member, io.BytesIO(b"oops"))
+        (self.release / "SHA256SUMS").write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + ASSET + "\n")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.dest.exists())
+        self.assertFalse((self.base / "escape").exists())
+
+    def test_architecture_rejected_before_network(self):
+        tools = self.base / "tools"
+        tools.mkdir()
+        (tools / "uname").write_text('#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) echo aarch64 ;; esac\n')
+        (tools / "uname").chmod(0o755)
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"])
+        result = self.run_installer(env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("architecture", result.stderr.lower())
+        self.assertFalse(self.dest.exists())
+
+    def test_missing_tomllib_rejected_before_network(self):
+        tools = self.base / "tools"
+        tools.mkdir()
+        (tools / "python3").write_text("#!/bin/sh\necho 'No module named tomllib' >&2\nexit 1\n")
+        (tools / "python3").chmod(0o755)
+        result = self.run_installer(env=dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"]))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("python", result.stderr.lower())
+        self.assertFalse(self.dest.exists())
+
+    def test_missing_curl_rejected_before_network(self):
+        tools = self.base / "tools"
+        tools.mkdir()
+        (tools / "uname").symlink_to("/usr/bin/uname")
+        result = self.run_installer(env=dict(os.environ, PATH=str(tools)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing dependency: curl", result.stderr)
+        self.assertFalse(self.dest.exists())
+
+    def staged_install(self, dest, umask=-1):
+        return subprocess.run(["python3", "-I", "-B", str(self.dest / "install-system.py"), str(self.dest), "--destdir", str(dest)], capture_output=True, text=True, timeout=10, umask=umask)
+
+    def test_restrictive_umask_still_creates_readable_system_profiles(self):
+        self.package()
+        self.assertEqual(self.run_installer().returncode, 0)
+        dest = self.base / "system"
+        result = self.staged_install(dest, umask=0o077)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for relative in ["etc/zenflow", "usr/local/bin", "usr/local/libexec", "usr/local/share/zenflow/darkshadow"]:
+            directory = dest / relative
+            while directory != dest:
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o755, str(directory))
+                directory = directory.parent
+        self.assertEqual((dest / "etc/zenflow/config.toml").stat().st_mode & 0o777, 0o644)
+
+    def test_repeat_install_preserves_existing_configuration(self):
+        self.package()
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dest = self.base / "system"
+        first = self.staged_install(dest)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        config = dest / "etc/zenflow/config.toml"
+        self.assertEqual(config.read_text(), CONFIG)
+        original = CONFIG + "\n# keep my existing settings\n"
+        config.write_text(original)
+        second = self.staged_install(dest)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(config.read_text(), original)
+        self.assertEqual((dest / "usr/local/libexec/zenflow").stat().st_mode & 0o777, 0o755)
+        self.assertFalse((dest / "home").exists())
+
+    def test_symlink_destination_is_rejected(self):
+        self.package()
+        self.assertEqual(self.run_installer().returncode, 0)
+        dest = self.base / "system"
+        (dest / "usr").mkdir(parents=True)
+        outside = self.base / "outside"
+        outside.mkdir()
+        (dest / "usr/local").symlink_to(outside, target_is_directory=True)
+        result = self.staged_install(dest)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_invalid_existing_config_fails_before_payload_replacement(self):
+        self.package()
+        self.assertEqual(self.run_installer().returncode, 0)
+        dest = self.base / "system"
+        self.assertEqual(self.staged_install(dest).returncode, 0)
+        config = dest / "etc/zenflow/config.toml"
+        binary = dest / "usr/local/libexec/zenflow"
+        config.write_text("[broken configuration\n")
+        binary.write_text("preserve old installed binary\n")
+        result = self.staged_install(dest)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(binary.read_text(), "preserve old installed binary\n")
+        self.assertEqual(config.read_text(), "[broken configuration\n")
+
+    def test_invalid_repository_cannot_inject_download_paths(self):
+        result = self.run_installer(extra=("--repo", "../injected"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.dest.exists())

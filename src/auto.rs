@@ -17,6 +17,9 @@ pub struct AutoEngine {
     candidate_start: Instant,
     last_process_refresh: Instant,
     cached_process_match: Option<(Mode, String)>,
+    last_cpu_refresh: Instant,
+    cpu_usage: Option<f32>,
+    explicit_start: Option<Instant>,
     initialized: bool,
     applied: bool,
 }
@@ -25,6 +28,7 @@ impl AutoEngine {
     pub fn new(initial_mode: Mode) -> Self {
         let mut sys = System::new().expect("Не удалось инициализировать sysinfo");
         sys.refresh_cpu_all();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
         Self {
             sys,
             current_applied: if initial_mode.is_concrete() {
@@ -38,6 +42,9 @@ impl AutoEngine {
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
             cached_process_match: None,
+            last_cpu_refresh: Instant::now(),
+            cpu_usage: None,
+            explicit_start: None,
             initialized: false,
             applied: false,
         }
@@ -45,6 +52,30 @@ impl AutoEngine {
 
     pub fn current_mode(&self) -> Mode {
         self.current_applied
+    }
+
+    pub fn cpu_usage(&self) -> Option<f32> {
+        self.cpu_usage
+    }
+
+    /// One-shot callers need two spaced CPU/process samples, not lifetime averages.
+    pub fn warm_up(&self) {
+        let remaining = (sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(1))
+            .saturating_sub(self.last_cpu_refresh.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
+        }
+    }
+
+    /// Advance monitor-only history without claiming a hardware application.
+    /// Hardware owners use evaluate + mark_applied only after a successful write.
+    pub fn recommend(&mut self, hw: &HardwareState, cfg: &AutoConfig) -> AutoDecision {
+        let decision = self.evaluate(hw, cfg);
+        if decision.changed {
+            self.current_applied = decision.target_mode;
+            self.applied = true;
+        }
+        decision
     }
 
     /// Only the application owner can acknowledge a successful hardware change.
@@ -56,14 +87,33 @@ impl AutoEngine {
     }
 
     pub fn evaluate(&mut self, hw: &HardwareState, cfg: &AutoConfig) -> AutoDecision {
+        if self.last_cpu_refresh.elapsed() >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
+            self.sys.refresh_cpu_all();
+            self.last_cpu_refresh = Instant::now();
+            let cpu = self.sys.global_cpu_usage();
+            self.cpu_usage = (cpu.is_finite() && (0.0..=100.0).contains(&cpu)).then_some(cpu);
+        }
         if let Some(error) = &hw.gpu_error {
+            self.candidate_mode = self.current_applied;
+            self.candidate_start = Instant::now();
+            self.explicit_start = None;
+            self.cached_process_match = None;
+            self.last_process_refresh = Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now);
             return AutoDecision {
                 target_mode: self.current_applied,
                 reason: format!("Auto paused: GPU telemetry unavailable ({error})"),
                 changed: false,
             };
         }
-        self.sys.refresh_cpu_all();
+        let Some(cpu_usage) = self.cpu_usage else {
+            return AutoDecision {
+                target_mode: self.current_applied,
+                reason: "Прогрев датчиков CPU: ожидается второй замер".into(),
+                changed: false,
+            };
+        };
 
         // 1. Refresh processes every 2 seconds
         if self.last_process_refresh.elapsed() >= Duration::from_millis(2000) || !self.initialized {
@@ -73,7 +123,7 @@ impl AutoEngine {
         }
 
         // 2. Determine raw candidate mode
-        let metrics = Self::evaluate_metrics(hw, self.sys.global_cpu_usage(), cfg);
+        let metrics = Self::evaluate_metrics(hw, cpu_usage, cfg);
         let (raw_candidate, reason, is_explicit_process) =
             Self::strongest_signal(self.cached_process_match.as_ref(), metrics);
 
@@ -99,6 +149,7 @@ impl AutoEngine {
             self.initialized = true;
             self.candidate_mode = raw_candidate;
             self.candidate_start = now;
+            self.explicit_start = is_explicit_process.then_some(now);
             return AutoDecision {
                 target_mode: raw_candidate,
                 reason,
@@ -110,23 +161,33 @@ impl AutoEngine {
         if raw_candidate != self.candidate_mode {
             self.candidate_mode = raw_candidate;
             self.candidate_start = now;
+            self.explicit_start = None;
+        }
+        if !is_explicit_process {
+            self.explicit_start = None;
+        } else if self.explicit_start.is_none() {
+            self.explicit_start = Some(now);
         }
 
         let is_upgrade = Self::rank(raw_candidate) > Self::rank(self.current_applied);
-        let required_duration = if is_explicit_process && is_upgrade {
-            // Known game or active AI started -> immediate response
-            Duration::from_millis(600)
-        } else if is_upgrade {
+        let required_duration = if is_upgrade {
             // General CPU/GPU metric spike -> require sustained 5 seconds of load
             Duration::from_secs(5)
         } else {
-            // Downscale to quiet mode -> require sustained 25 seconds of quietness
+            // Downscale only after a sustained quiet interval.
             Duration::from_secs(cfg.downscale_delay_secs.max(20))
         };
+        // Keep continuous target evidence across source changes, while the fast
+        // process path requires its own uninterrupted 600ms of evidence.
+        let process_ready = is_upgrade
+            && self
+                .explicit_start
+                .is_some_and(|start| now.duration_since(start) >= Duration::from_millis(600));
 
         let changed = !self.applied
             || (raw_candidate != self.current_applied
-                && now.duration_since(self.candidate_start) >= required_duration);
+                && (process_ready
+                    || now.duration_since(self.candidate_start) >= required_duration));
         let target_mode = if changed {
             raw_candidate
         } else {
@@ -169,9 +230,9 @@ impl AutoEngine {
     fn evaluate_metrics(hw: &HardwareState, cpu_usage: f32, cfg: &AutoConfig) -> (Mode, String) {
         let gpu_util = hw.gpu.as_ref().map(|g| g.util_gpu_percent).unwrap_or(0);
         let gpu_power = hw.gpu.as_ref().map(|g| g.power_draw_w).unwrap_or(0.0);
-
-        // Turbo condition: High GPU power (>95W) AND high util (>75%), or heavy sustained CPU (>65%)
-        if (gpu_util >= cfg.turbo_gpu_util && gpu_power >= 95.0)
+        // A capped GPU may be saturated at low wattage. Requiring high power here
+        // traps Auto in the very profile that prevents the GPU from drawing more.
+        if (hw.gpu.is_some() && gpu_util >= cfg.turbo_gpu_util)
             || cpu_usage >= cfg.turbo_cpu_util as f32
         {
             return (
@@ -183,10 +244,7 @@ impl AutoEngine {
             );
         }
 
-        // Active condition: Real 3D gaming / workload (GPU power >= 55W or CPU >= 30%)
-        if (gpu_util > cfg.chill_gpu_util && gpu_power >= 55.0)
-            || cpu_usage > cfg.chill_cpu_util as f32
-        {
+        if gpu_util > cfg.chill_gpu_util || cpu_usage > cfg.chill_cpu_util as f32 {
             return (
                 Mode::Active,
                 format!(
@@ -196,7 +254,6 @@ impl AutoEngine {
             );
         }
 
-        // Chill condition: Desktop, live wallpaper (mpvpaper), YouTube, reading (GPU < 55W, CPU < 30%)
         (
             Mode::Chill,
             format!(
@@ -207,100 +264,105 @@ impl AutoEngine {
     }
 
     fn scan_processes(&self) -> Option<(Mode, String)> {
-        // Heavy AAA games that always demand Turbo
-        const HEAVY_GAMES: &[&str] = &[
-            "gamescope",
-            "wine64-preloader",
-            "proton",
-            "cyberpunk2077",
-            "witcher3",
-            "starfield",
-            "eldenring",
-            "baldursgate3",
-        ];
+        let mut found_candidate: Option<(Mode, String)> = None;
+        for process in self.sys.processes().values() {
+            let args: Vec<String> = process
+                .cmd()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            if let Some(signal) = Self::classify_process(
+                &process.name().to_string_lossy(),
+                &args,
+                process.cpu_usage(),
+            ) {
+                if signal.0 == Mode::Turbo {
+                    return Some(signal);
+                }
+                found_candidate = Some(signal);
+            }
+        }
+        found_candidate
+    }
 
-        // Specific AI execution engines (when actively computing)
-        const AI_ACTIVE_RUNNERS: &[&str] =
-            &["ollama_llama_server", "llama-cli", "vllm", "koboldcpp"];
-
-        // Light/esports games
-        const ACTIVE_GAMES: &[&str] = &[
+    fn classify_process(name: &str, args: &[String], cpu: f32) -> Option<(Mode, String)> {
+        if !cpu.is_finite() || cpu < 2.0 {
+            return None;
+        }
+        let normalize = |value: &str| {
+            let value = value
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(value)
+                .to_ascii_lowercase();
+            value.strip_suffix(".exe").unwrap_or(&value).to_string()
+        };
+        let name = normalize(name);
+        let executable = args
+            .first()
+            .map(|s| normalize(s))
+            .unwrap_or_else(|| name.clone());
+        let matches =
+            |names: &[&str]| names.contains(&name.as_str()) || names.contains(&executable.as_str());
+        let heavy_game = cpu >= 10.0
+            && matches(&[
+                "cyberpunk2077",
+                "witcher3",
+                "starfield",
+                "eldenring",
+                "baldursgate3",
+                "bg3",
+                "bg3_dx11",
+            ]);
+        let ai_workload = cpu >= 20.0
+            && (matches(&[
+                "ollama",
+                "ollama_llama_server",
+                "llama-server",
+                "llama-cli",
+                "vllm",
+                "koboldcpp",
+            ]) || (name.starts_with("python")
+                && args.iter().any(|arg| {
+                    let arg = arg.to_ascii_lowercase().replace('\\', "/");
+                    matches!(arg.as_str(), "vllm" | "torch.distributed.run" | "diffusers")
+                        || arg.starts_with("vllm.")
+                        || arg.contains("/comfyui/")
+                })));
+        let compilation = cpu >= 30.0
+            && matches(&[
+                "rustc", "cargo", "clang", "clang++", "gcc", "g++", "cc1", "cc1plus",
+            ]);
+        let mode = if heavy_game || ai_workload || compilation {
+            Mode::Turbo
+        } else if matches(&[
             "cs2",
             "dota2",
             "osu!",
+            "osu",
             "minecraft",
-            "javaw",
             "retroarch",
             "ryujinx",
             "yuzu",
             "rpcs3",
             "pcsx2",
-        ];
-
-        let mut found_candidate: Option<(Mode, String)> = None;
-
-        for process in self.sys.processes().values() {
-            let name_lower = process.name().to_string_lossy().to_lowercase();
-            let cpu = process.cpu_usage();
-
-            // 1. Direct heavy games -> Immediate Turbo
-            for kw in HEAVY_GAMES {
-                if name_lower.contains(kw) {
-                    return Some((Mode::Turbo, format!("Игра: {}", name_lower)));
-                }
-            }
-
-            // 2. Active AI inference runners
-            for kw in AI_ACTIVE_RUNNERS {
-                if name_lower.contains(kw) && cpu > 10.0 {
-                    return Some((Mode::Turbo, format!("ИИ-инференс: {}", kw)));
-                }
-            }
-
-            // 3. Ollama / Python AI daemon: only Turbo if ACTUALLY generating (CPU > 20%)
-            if (name_lower == "ollama" || name_lower.contains("python")) && cpu > 20.0 {
-                let is_ai = name_lower == "ollama"
-                    || process.cmd().iter().any(|arg| {
-                        let a = arg.to_string_lossy().to_lowercase();
-                        a.contains("torch")
-                            || a.contains("diffusers")
-                            || a.contains("ollama")
-                            || a.contains("comfy")
-                    });
-
-                if is_ai {
-                    return Some((
-                        Mode::Turbo,
-                        format!("ИИ-вычисления: {} (CPU: {:.0}%)", name_lower, cpu),
-                    ));
-                }
-            }
-
-            // 4. Compilers under active load
-            if (name_lower == "rustc"
-                || name_lower == "cargo"
-                || name_lower == "clang++"
-                || name_lower == "g++")
-                && cpu > 30.0
-            {
-                return Some((
-                    Mode::Turbo,
-                    format!("Компиляция: {} (нагрузка {:.0}%)", name_lower, cpu),
-                ));
-            }
-
-            // 5. Active games (only actual games, not IDEs/text editors)
-            if found_candidate.is_none() {
-                for kw in ACTIVE_GAMES {
-                    if name_lower.contains(kw) {
-                        found_candidate = Some((Mode::Active, name_lower.clone()));
-                        break;
-                    }
-                }
-            }
-        }
-
-        found_candidate
+            "cyberpunk2077",
+            "witcher3",
+            "starfield",
+            "eldenring",
+            "baldursgate3",
+            "bg3",
+            "bg3_dx11",
+        ]) || (matches(&["java", "javaw"])
+            && args
+                .iter()
+                .any(|arg| arg.starts_with("net.minecraft.") || arg.starts_with("-Dminecraft.")))
+        {
+            Mode::Active
+        } else {
+            return None;
+        };
+        Some((mode, format!("{executable} (CPU {:.0}% одного ядра)", cpu)))
     }
 }
 
@@ -335,6 +397,67 @@ mod tests {
     }
 
     #[test]
+    fn stable_target_survives_alternating_metric_and_process_signals() {
+        let cfg = AutoConfig::default();
+        for (initial, target, duration) in [
+            (Mode::Chill, Mode::Turbo, 6),
+            (
+                Mode::Turbo,
+                Mode::Active,
+                cfg.downscale_delay_secs.max(20) + 2,
+            ),
+        ] {
+            let mut engine = AutoEngine::new(initial);
+            let start = Instant::now();
+            engine.consider_candidate(initial, "initial".into(), false, &cfg, start);
+            engine.mark_applied(initial);
+            let mut last = None;
+            for seconds in (0..=duration).step_by(2) {
+                last = Some(engine.consider_candidate(
+                    target,
+                    "continuous demand".into(),
+                    seconds % 4 == 2,
+                    &cfg,
+                    start + Duration::from_secs(seconds),
+                ));
+            }
+            assert!(
+                last.unwrap().changed,
+                "stable {target} must not restart its timer when the source changes"
+            );
+        }
+    }
+
+    #[test]
+    fn process_shortcut_requires_its_own_continuous_evidence() {
+        let mut engine = AutoEngine::new(Mode::Chill);
+        let cfg = AutoConfig::default();
+        let now = Instant::now();
+        engine.consider_candidate(Mode::Chill, "initial".into(), false, &cfg, now);
+        engine.mark_applied(Mode::Chill);
+        engine.consider_candidate(Mode::Turbo, "metrics".into(), false, &cfg, now);
+        let first_process = engine.consider_candidate(
+            Mode::Turbo,
+            "new process".into(),
+            true,
+            &cfg,
+            now + Duration::from_secs(2),
+        );
+        assert!(
+            !first_process.changed,
+            "metric history cannot be reused for the 600ms process shortcut"
+        );
+        let sustained = engine.consider_candidate(
+            Mode::Turbo,
+            "process".into(),
+            true,
+            &cfg,
+            now + Duration::from_millis(2600),
+        );
+        assert!(sustained.changed);
+    }
+
+    #[test]
     fn configured_cpu_thresholds_drive_metric_decisions() {
         let state = idle_hardware();
         let cfg = AutoConfig {
@@ -353,6 +476,74 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn busy_gpu_does_not_need_high_wattage_to_escape_chill() {
+        let mut state = idle_hardware();
+        state.gpu = Some(crate::hardware::gpu::GpuInfo {
+            name: "fixture GPU".into(),
+            temperature_c: 40.0,
+            fan_speed_percent: None,
+            power_draw_w: 20.0,
+            power_limit_w: 145.0,
+            power_min_limit_w: 10.0,
+            power_max_limit_w: 145.0,
+            util_gpu_percent: 90,
+            util_mem_percent: 20,
+            memory_used_mb: 100,
+            memory_total_mb: 8000,
+            clock_graphics_mhz: 500,
+            clock_memory_mhz: 1000,
+            persistence_mode: false,
+        });
+        let cfg = AutoConfig::default();
+        assert_eq!(
+            AutoEngine::evaluate_metrics(&state, 0.0, &cfg).0,
+            Mode::Turbo
+        );
+        state.gpu.as_mut().unwrap().util_gpu_percent = 30;
+        assert_eq!(
+            AutoEngine::evaluate_metrics(&state, 0.0, &cfg).0,
+            Mode::Active
+        );
+        state.gpu.as_mut().unwrap().power_limit_w = 0.0;
+        assert_eq!(
+            AutoEngine::evaluate_metrics(&state, 0.0, &cfg).0,
+            Mode::Active
+        );
+    }
+
+    #[test]
+    fn unsampled_cpu_cannot_trigger_the_first_application() {
+        let mut engine = AutoEngine::new(Mode::Active);
+        let decision = engine.evaluate(&idle_hardware(), &AutoConfig::default());
+        assert!(!decision.changed, "CPU deltas need two spaced samples");
+        assert_eq!(decision.target_mode, Mode::Active);
+    }
+
+    #[test]
+    fn missing_gpu_samples_interrupt_sustained_load() {
+        let mut engine = AutoEngine::new(Mode::Chill);
+        let cfg = AutoConfig::default();
+        let begin = Instant::now();
+        engine.consider_candidate(Mode::Chill, "idle".into(), false, &cfg, begin);
+        engine.mark_applied(Mode::Chill);
+        engine.consider_candidate(Mode::Turbo, "load".into(), false, &cfg, begin);
+        let mut state = idle_hardware();
+        state.gpu_error = Some("sensor disconnected".into());
+        engine.evaluate(&state, &cfg);
+        let recovered = engine.consider_candidate(
+            Mode::Turbo,
+            "recovered".into(),
+            false,
+            &cfg,
+            begin + Duration::from_secs(6),
+        );
+        assert!(
+            !recovered.changed,
+            "Unknown intervals are not sustained load"
+        );
     }
 
     #[test]
@@ -555,5 +746,63 @@ mod tests {
         assert_eq!(mode, Mode::Turbo);
         assert_eq!(reason, "GPU load");
         assert!(!explicit);
+    }
+
+    #[test]
+    fn only_active_workloads_count_as_process_signals() {
+        for (name, args, cpu, expected) in [
+            ("gamescope", vec!["gamescope", "--", "cs2"], 50.0, None),
+            ("wine64-preloader", vec![], 50.0, None),
+            ("proton", vec![], 99.0, None),
+            ("not-cs2-helper", vec![], 50.0, None),
+            ("javaw", vec!["javaw", "editor.jar"], 40.0, None),
+            ("ollama", vec![], 0.0, None),
+            ("cyberpunk2077", vec![], 0.0, None),
+            ("cs2", vec![], 2.0, Some(Mode::Active)),
+            (
+                "Cyberpunk2077.ex",
+                vec!["C:\\Games\\Cyberpunk2077.exe"],
+                30.0,
+                Some(Mode::Turbo),
+            ),
+            ("rustc", vec![], 90.0, Some(Mode::Turbo)),
+            ("rustc", vec![], 0.1, None),
+            (
+                "python3",
+                vec!["python3", "-m", "vllm.entrypoints.openai.api_server"],
+                80.0,
+                Some(Mode::Turbo),
+            ),
+            ("python3", vec!["python3", "my-torch-notes.py"], 80.0, None),
+        ] {
+            let args: Vec<_> = args.into_iter().map(String::from).collect();
+            assert_eq!(
+                AutoEngine::classify_process(name, &args, cpu).map(|s| s.0),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_recommendation_keeps_history_between_polls() {
+        let mut engine = AutoEngine::new(Mode::Active);
+        engine.cpu_usage = Some(0.0);
+        let cfg = AutoConfig::default();
+        let first = engine.recommend(&idle_hardware(), &cfg);
+        assert_eq!(first.target_mode, Mode::Chill);
+        assert!(first.changed);
+        let now = Instant::now();
+        let spike = engine.consider_candidate(Mode::Turbo, "short spike".into(), false, &cfg, now);
+        assert!(!spike.changed);
+        assert_eq!(spike.target_mode, Mode::Chill);
+        let quiet = engine.consider_candidate(
+            Mode::Chill,
+            "idle".into(),
+            false,
+            &cfg,
+            now + Duration::from_secs(1),
+        );
+        assert!(!quiet.changed);
     }
 }

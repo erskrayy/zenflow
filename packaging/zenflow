@@ -1,0 +1,21 @@
+#!/bin/sh
+# Hardware writes are restricted to the protected installation and polkit.
+set -u
+binary=/usr/local/libexec/zenflow
+helper=/usr/local/libexec/zenflow-apply
+apply_profile() {
+    /usr/bin/pkexec "$helper" "$1" || return "$?"
+    selection=$(/usr/bin/python3 -I -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("/etc/zenflow/config.toml").read_text())["active_mode"])') || return 1
+    "$binary" select "$selection" >/dev/null
+}
+case "${1-}" in
+    chill|active|turbo|auto|tui|auto-panel)
+        if [ "$#" -eq 1 ]; then apply_profile "$1"; exit "$?"; fi ;;
+    set)
+        if [ "$#" -eq 2 ]; then
+            case "$2" in chill|active|turbo|auto) apply_profile "$2"; exit "$?" ;; esac
+        fi ;;
+    '')
+        if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then apply_profile tui; exit "$?"; fi ;;
+esac
+exec "$binary" "$@"

@@ -160,6 +160,43 @@ impl CpuManager {
         plan_profile(Path::new("/sys/devices/system/cpu"), profile).map(|_| ())
     }
 
+    pub fn capabilities(root: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+        use std::collections::BTreeSet;
+        let mut common: Option<BTreeSet<String>> = None;
+        let mut common_epp: Option<BTreeSet<String>> = None;
+        for policy in policy_paths(root)? {
+            let values: BTreeSet<String> = read_value(&policy.join("scaling_available_governors"))?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            common = Some(match common {
+                Some(previous) => previous.intersection(&values).cloned().collect(),
+                None => values,
+            });
+            let preferences: BTreeSet<String> =
+                fs::read_to_string(policy.join("energy_performance_preference"))
+                    .and_then(|_| {
+                        fs::read_to_string(policy.join("energy_performance_available_preferences"))
+                    })
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+            common_epp = Some(match common_epp {
+                Some(previous) => previous.intersection(&preferences).cloned().collect(),
+                None => preferences,
+            });
+        }
+        let governors: Vec<_> = common.unwrap_or_default().into_iter().collect();
+        if governors.is_empty() {
+            return Err("No common CPU frequency governor across policies".into());
+        }
+        Ok((
+            governors,
+            common_epp.unwrap_or_default().into_iter().collect(),
+        ))
+    }
+
     pub fn apply_profile(profile: &ProfileConfig) -> Result<(), String> {
         let plan = plan_profile(Path::new("/sys/devices/system/cpu"), profile)?;
         write_plan(&plan)
@@ -342,7 +379,10 @@ mod tests {
     #[test]
     fn sparse_policy_fixture_receives_all_requested_settings() {
         let fixture = Fixture::new();
-        let plan = plan_profile(&fixture.0, &crate::config::Config::default().chill).unwrap();
+        let mut profile = crate::config::Config::default().chill;
+        profile.cpu_epp = Some("power".into());
+        profile.cpu_max_freq_mhz = Some(2800);
+        let plan = plan_profile(&fixture.0, &profile).unwrap();
         assert_eq!(plan.len(), 6);
         write_plan(&plan).unwrap(); // Only fixture paths from the temporary root.
         for index in [0, 4] {

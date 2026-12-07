@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod auto;
 pub mod config;
 pub mod hardware;
@@ -7,6 +8,7 @@ pub mod service;
 pub mod tui;
 pub mod waybar;
 
+use ai::AiFeedback;
 use auto::{AutoDecision, AutoEngine};
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
@@ -47,6 +49,11 @@ enum Commands {
         #[arg(value_enum)]
         mode: CliMode,
     },
+    /// Save a monitor preference without applying hardware settings (user only)
+    Select {
+        #[arg(value_enum)]
+        mode: CliMode,
+    },
     /// Monitor workloads; apply recommendations only as root with Auto selected
     Daemon,
     /// Manage the systemd user service (does not grant tuning permissions)
@@ -55,15 +62,23 @@ enum Commands {
         action: ServiceAction,
     },
     /// Print one Waybar JSON status object
-    Waybar,
+    Waybar {
+        /// Stream status continuously, preserving Auto recommendation history
+        #[arg(long)]
+        watch: bool,
+    },
     /// Print Hyprland/Waybar integration examples
     Hyprland,
     /// Read sensors and show the configured selection
     Status,
     /// Open the terminal dashboard (unprivileged sessions monitor only)
     Tui,
+    /// Select Auto and keep one authorized tuning panel open
+    AutoPanel,
     /// Print safe installation guidance without changing policy or services
     Setup,
+    /// Print hardware-adapted profile TOML without writing files or applying settings
+    GenerateConfig,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -111,8 +126,35 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    let _regulator = if Privilege::is_root()
+        && (matches!(
+            &cli.command,
+            Some(Commands::Tui | Commands::AutoPanel | Commands::Daemon)
+        ) || (cli.command.is_none() && std::io::stdout().is_terminal()))
+    {
+        Some(ApplicationLock::acquire_regulator(&Config::config_path())
+            .map_err(|e| format!("A tuning panel or regulator is already running, or its lock is unavailable: {e}"))?)
+    } else {
+        None
+    };
     // These branches neither load nor create hardware configuration.
     match &cli.command {
+        Some(Commands::GenerateConfig) => {
+            let limits = hardware::gpu::GpuManager::new()
+                .power_limits()
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "NVIDIA power limits unavailable; generating CPU-only profiles: {error}"
+                    );
+                    None
+                });
+            let generated = Config::for_hardware(Path::new("/sys/devices/system/cpu"), limits)?;
+            println!(
+                "{}",
+                toml::to_string_pretty(&generated).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
         Some(Commands::Setup) => {
             println!("{}", Privilege::installation_guidance());
             return Ok(());
@@ -122,6 +164,7 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         Some(Commands::Service { action }) => return handle_service_action(action.clone()),
+        Some(Commands::Waybar { watch: true }) => return waybar::watch(&Config::config_path()),
         _ => {}
     }
     let (mut config, config_path) = Config::load_or_create()?;
@@ -155,11 +198,39 @@ fn run() -> Result<(), String> {
         Some(Commands::Turbo) => apply_mode(Mode::Turbo, &mut config, &config_path)?,
         Some(Commands::Auto) => apply_mode(Mode::Auto, &mut config, &config_path)?,
         Some(Commands::Set { mode }) => apply_mode(mode.into(), &mut config, &config_path)?,
+        Some(Commands::Select { mode }) => {
+            if Privilege::is_root() {
+                return Err("Monitor preferences must be selected as an ordinary user; use set for privileged application".into());
+            }
+            let _lock = ApplicationLock::acquire(&config_path).map_err(|e| e.to_string())?;
+            config = Config::load_from(&config_path)?;
+            config.active_mode = mode.into();
+            config.save_to(&config_path).map_err(|e| e.to_string())?;
+            println!(
+                "Selected {} (monitor only; no hardware settings changed)",
+                config.active_mode
+            );
+        }
         Some(Commands::Daemon) => run_daemon(&mut config, &config_path)?,
-        Some(Commands::Service { .. } | Commands::Setup | Commands::Hyprland) => unreachable!(),
-        Some(Commands::Waybar) => waybar::output_waybar_json(&config),
+        Some(
+            Commands::Service { .. }
+            | Commands::Setup
+            | Commands::Hyprland
+            | Commands::GenerateConfig,
+        ) => unreachable!(),
+        Some(Commands::Waybar { watch: false }) => waybar::output_waybar_json(&config),
+        Some(Commands::Waybar { watch: true }) => unreachable!(),
         Some(Commands::Status) => print_status(&config),
         Some(Commands::Tui) => {
+            tui::run_tui(config, config_path).map_err(|e| e.to_string())?;
+        }
+        Some(Commands::AutoPanel) => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(
+                    "Auto panel requires an interactive terminal; no settings applied".into(),
+                );
+            }
+            apply_mode(Mode::Auto, &mut config, &config_path)?;
             tui::run_tui(config, config_path).map_err(|e| e.to_string())?;
         }
         None => {
@@ -197,6 +268,7 @@ fn apply_mode(mode: Mode, config: &mut Config, config_path: &Path) -> Result<(),
             return Err(format!("Auto paused: GPU telemetry unavailable ({error})"));
         }
         let mut auto_engine = AutoEngine::new(Mode::Chill);
+        auto_engine.warm_up();
         let decision = auto_engine.evaluate(&state, &config.auto);
         println!(
             "Auto recommendation: {} ({})",
@@ -263,6 +335,8 @@ fn run_daemon(config: &mut Config, config_path: &Path) -> Result<(), String> {
 
     let controller = HardwareController::new();
     let mut auto_engine = AutoEngine::new(config.active_mode);
+    let mut ai_feedback = AiFeedback::new(&config.auto);
+    let mut advisor_config = config.auto.clone();
     let mut was_auto = false;
     let mut last_recommendation = None;
     let mut retry_after = std::time::Instant::now();
@@ -287,6 +361,10 @@ fn run_daemon(config: &mut Config, config_path: &Path) -> Result<(), String> {
                     retry_after = std::time::Instant::now();
                 }
                 *config = updated;
+                if advisor_config != config.auto {
+                    ai_feedback.reconfigure(&config.auto);
+                    advisor_config = config.auto.clone();
+                }
             }
             Err(e) => {
                 eprintln!("Skipping tuning: {e}");
@@ -300,7 +378,11 @@ fn run_daemon(config: &mut Config, config_path: &Path) -> Result<(), String> {
                 retry_after = std::time::Instant::now();
             }
             let state = controller.read_state();
-            let decision: AutoDecision = auto_engine.evaluate(&state, &config.auto);
+            let mut decision: AutoDecision = if Privilege::is_root() {
+                auto_engine.evaluate(&state, &config.auto)
+            } else {
+                auto_engine.recommend(&state, &config.auto)
+            };
             if last_recommendation != Some(decision.target_mode) {
                 println!(
                     "{} Auto recommendation: {} ({})",
@@ -322,11 +404,17 @@ fn run_daemon(config: &mut Config, config_path: &Path) -> Result<(), String> {
                     }
                 }
             }
+            // Optional network work cannot hold the hardware/configuration lock.
+            drop(application_lock);
+            ai_feedback.annotate(&state, &mut decision, auto_engine.cpu_usage());
+            if decision.reason.contains("AI-подсказка:") {
+                println!("{} {}", chrono_now(), decision.reason);
+            }
         } else {
             last_recommendation = None;
+            drop(application_lock);
         }
         was_auto = config.active_mode == Mode::Auto;
-        drop(application_lock);
         sleep_interruptibly(
             &running,
             Duration::from_secs(config.auto.poll_interval_secs),
@@ -393,6 +481,7 @@ fn print_status(config: &Config) {
 
     if config.active_mode == Mode::Auto {
         let mut auto_engine = AutoEngine::new(Mode::Chill);
+        auto_engine.warm_up();
         let decision = auto_engine.evaluate(&state, &config.auto);
         println!(
             "Настроен: {} {} ➔ Рекомендация (не подтверждение применения): {} {} ({})\n",
@@ -492,10 +581,14 @@ fn print_hyprland_config() {
         "{}",
         "----------------------------------------------------".bright_black()
     );
-    println!("bind = $mainMod, F1, exec, zenflow chill");
-    println!("bind = $mainMod, F2, exec, zenflow active");
-    println!("bind = $mainMod, F3, exec, zenflow turbo");
-    println!("bind = $mainMod, F4, exec, zenflow auto");
+    println!(
+        "# Monitor selections only; hardware application requires a reviewed root-owned installation."
+    );
+    println!("bind = $mainMod, F1, exec, zenflow select chill");
+    println!("bind = $mainMod, F2, exec, zenflow select active");
+    println!("bind = $mainMod, F3, exec, zenflow select turbo");
+    println!("bind = $mainMod, F4, exec, zenflow select auto");
+    println!("bind = $mainMod, F5, exec, kitty -e zenflow tui");
     println!(
         "{}",
         "----------------------------------------------------".bright_black()
@@ -508,16 +601,23 @@ fn print_hyprland_config() {
     );
     println!(
         r#""custom/zenflow": {{
-    "exec": "zenflow waybar",
-    "interval": 2,
+    "exec": "zenflow waybar --watch",
+    "restart-interval": 5,
+    "exec-on-event": false,
     "return-type": "json",
-    "on-click": "alacritty -e zenflow tui",
-    "on-click-right": "zenflow auto"
+    "format": "{{}}",
+    "tooltip": true,
+    "on-click": "kitty -e zenflow tui",
+    "on-click-right": "zenflow select auto"
 }}"#
     );
     println!(
         "{}",
         "----------------------------------------------------".bright_black()
+    );
+    println!("Add custom/zenflow to modules-right. Do not set interval or signal for --watch.");
+    println!(
+        "\nOptional style.css rules:\n#custom-zenflow.chill, #custom-zenflow.recommended-chill {{ color: #9ece6a; }}\n#custom-zenflow.active, #custom-zenflow.recommended-active {{ color: #7dcfff; }}\n#custom-zenflow.turbo, #custom-zenflow.recommended-turbo {{ color: #ffb86c; }}\n#custom-zenflow.error {{ color: #f7768e; }}"
     );
 }
 

@@ -106,8 +106,13 @@ impl Backend for SystemBackend {
         if let Some(power) = profile.gpu_power_limit_w {
             GpuManager::set_power_limit(power)?;
         }
-        GpuManager::set_clock_lock(profile.gpu_lock_max_clock_mhz)?;
-        GpuManager::set_persistence(profile.gpu_persistence)
+        if profile.gpu_lock_max_clock_mhz.is_some() || profile.gpu_reset_clocks {
+            GpuManager::set_clock_lock(profile.gpu_lock_max_clock_mhz)?;
+        }
+        if let Some(enabled) = profile.gpu_persistence {
+            GpuManager::set_persistence(enabled)?;
+        }
+        Ok(())
     }
     fn memory(&mut self) -> Result<(), String> {
         MemoryManager::trim_caches()

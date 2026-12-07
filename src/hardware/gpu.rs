@@ -90,20 +90,42 @@ impl GpuManager {
     }
 
     pub fn preflight(profile: &ProfileConfig) -> Result<bool, String> {
+        if profile.gpu_power_limit_w.is_none()
+            && profile.gpu_lock_max_clock_mhz.is_none()
+            && !profile.gpu_reset_clocks
+            && profile.gpu_persistence.is_none()
+        {
+            return Ok(false);
+        }
         let manager = Self::new();
         manager.check_resolution()?;
         if !manager.is_available() {
-            return Ok(false);
+            return Err("Explicit GPU settings require a working NVIDIA utility/device".into());
         }
         let output = manager.command(&[
             "--id=0",
-            "--query-gpu=power.min_limit,power.max_limit,clocks.max.graphics",
+            "--query-gpu=power.min_limit,power.max_limit,clocks.max.graphics,persistence_mode",
             "--format=csv,noheader,nounits",
         ])?;
         let text =
             std::str::from_utf8(&output.stdout).map_err(|_| "Invalid NVIDIA limit encoding")?;
-        validate_limits(text, profile)?;
+        validate_capabilities(text, profile)?;
         Ok(true)
+    }
+
+    pub fn power_limits(&self) -> Result<Option<(f32, f32)>, String> {
+        self.check_resolution()?;
+        if !self.is_available() {
+            return Ok(None);
+        }
+        let output = self.command(&[
+            "--id=0",
+            "--query-gpu=power.min_limit,power.max_limit",
+            "--format=csv,noheader,nounits",
+        ])?;
+        let text =
+            std::str::from_utf8(&output.stdout).map_err(|_| "Invalid NVIDIA limit encoding")?;
+        parse_power_limits(text)
     }
 
     fn check_resolution(&self) -> Result<(), String> {
@@ -167,6 +189,35 @@ fn number(text: &str) -> Result<f32, String> {
     Ok(value)
 }
 
+fn parse_power_limits(text: &str) -> Result<Option<(f32, f32)>, String> {
+    let fields: Vec<_> = text.trim().split(',').map(str::trim).collect();
+    if fields.len() != 2 || text.trim().lines().count() != 1 {
+        return Err("Malformed NVIDIA power range".into());
+    }
+    if fields
+        .iter()
+        .any(|v| matches!(*v, "N/A" | "[N/A]" | "[Not Supported]"))
+    {
+        return Ok(None);
+    }
+    let range = (number(fields[0])?, number(fields[1])?);
+    if range.0 <= 0.0 || range.1 < range.0 {
+        return Err("Invalid NVIDIA power range".into());
+    }
+    Ok(Some(range))
+}
+
+fn validate_capabilities(text: &str, profile: &ProfileConfig) -> Result<(), String> {
+    let fields: Vec<_> = text.trim().split(',').map(str::trim).collect();
+    if fields.len() != 4 || text.trim().lines().count() != 1 {
+        return Err("Malformed NVIDIA capabilities".into());
+    }
+    if profile.gpu_persistence.is_some() && !matches!(fields[3], "Enabled" | "Disabled") {
+        return Err("GPU persistence control is unsupported/unavailable".into());
+    }
+    validate_limits(&fields[..3].join(","), profile)
+}
+
 fn parse_info(text: &str) -> Result<GpuInfo, String> {
     let fields: Vec<_> = text
         .lines()
@@ -223,7 +274,16 @@ fn validate_limits(text: &str, profile: &ProfileConfig) -> Result<(), String> {
     if fields.len() != 3 {
         return Err("Malformed NVIDIA limits".into());
     }
-    let (min, max, clock) = (number(fields[0])?, number(fields[1])?, number(fields[2])?);
+    let (min, max) = if profile.gpu_power_limit_w.is_some() {
+        (number(fields[0])?, number(fields[1])?)
+    } else {
+        (f32::MIN_POSITIVE, f32::MAX)
+    };
+    let clock = if profile.gpu_lock_max_clock_mhz.is_some() || profile.gpu_reset_clocks {
+        number(fields[2])?
+    } else {
+        f32::MAX
+    };
     if min <= 0.0 || max < min || clock < 210.0 {
         return Err("Invalid NVIDIA device limits".into());
     }
@@ -274,5 +334,38 @@ mod tests {
         profile.gpu_power_limit_w = Some(130);
         profile.gpu_lock_max_clock_mhz = Some(3001);
         assert!(validate_limits("100, 145, 3000", &profile).is_err());
+    }
+
+    #[test]
+    fn power_only_requests_do_not_require_supported_gpu_clock_controls() {
+        let mut profile = crate::config::Config::default().active;
+        profile.gpu_power_limit_w = Some(110);
+        assert!(validate_limits("100, 145, N/A", &profile).is_ok());
+        profile.gpu_lock_max_clock_mhz = Some(1000);
+        assert!(validate_limits("100, 145, N/A", &profile).is_err());
+    }
+
+    #[test]
+    fn unavailable_power_range_omits_gpu_power_settings() {
+        assert_eq!(parse_power_limits("[N/A], [N/A]\n").unwrap(), None);
+        assert_eq!(parse_power_limits("N/A, N/A\n").unwrap(), None);
+        assert_eq!(
+            parse_power_limits("60.2, 200.8\n").unwrap(),
+            Some((60.2, 200.8))
+        );
+        assert!(parse_power_limits("NaN, 200").is_err());
+        assert!(parse_power_limits("200, 100").is_err());
+        assert!(parse_power_limits("100, 200\n100, 200").is_err());
+    }
+
+    #[test]
+    fn unsupported_explicit_gpu_operations_fail_capability_validation() {
+        let mut profile = crate::config::Config::default().active;
+        profile.gpu_persistence = Some(true);
+        assert!(validate_capabilities("N/A, N/A, N/A, N/A", &profile).is_err());
+        assert!(validate_capabilities("N/A, N/A, N/A, Disabled", &profile).is_ok());
+        profile.gpu_persistence = None;
+        profile.gpu_reset_clocks = true;
+        assert!(validate_capabilities("100, 200, N/A, Disabled", &profile).is_err());
     }
 }

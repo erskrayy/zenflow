@@ -1,26 +1,100 @@
 use crate::auto::AutoEngine;
 use crate::config::{Config, Mode};
 use crate::hardware::{HardwareController, HardwareState};
+use crate::privilege::Privilege;
 use serde_json::json;
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Duration;
 
 pub fn output_waybar_json(config: &Config) {
+    let mut engine = AutoEngine::new(Mode::Active);
+    engine.warm_up();
     let controller = HardwareController::new();
     let state = controller.read_state();
+    println!(
+        "{}",
+        frame(config, &state, &mut engine, &Config::config_path())
+    );
+}
 
-    let recommendation = if config.active_mode == Mode::Auto {
-        let mut auto_engine = AutoEngine::new(Mode::Active);
-        let decision = auto_engine.evaluate(&state, &config.auto);
+/// Waybar owns this child's lifetime. A closed stdout ends the monitor cleanly.
+pub fn watch(path: &Path) -> Result<(), String> {
+    // Workspace helpers may match our `waybar` subcommand as a process name and
+    // send the panel's SIGRTMIN+8 refresh signal here too. The producer already
+    // refreshes itself; this notification must not terminate its stable history.
+    if unsafe { libc::signal(libc::SIGRTMIN() + 8, libc::SIG_IGN) } == libc::SIG_ERR {
+        return Err(format!(
+            "Cannot ignore panel refresh signal: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let controller = HardwareController::new();
+    let mut engine = AutoEngine::new(Mode::Active);
+    let mut previous = None;
+    loop {
+        let (output, delay) = match Config::load_from(path) {
+            Ok(config) => {
+                if previous.as_ref().is_some_and(|old| old != &config) {
+                    engine = AutoEngine::new(Mode::Active);
+                    engine.warm_up();
+                }
+                let state = controller.read_state();
+                let output = frame(&config, &state, &mut engine, path);
+                let delay = Duration::from_secs(config.auto.poll_interval_secs.min(5));
+                previous = Some(config);
+                (output, delay)
+            }
+            Err(error) => {
+                // Do not keep presenting a stale mode after an invalid live reload.
+                engine = AutoEngine::new(Mode::Active);
+                previous = None;
+                (
+                    json!({"text": "⚡ Zenflow !", "tooltip": escape_markup(&error),
+                    "class": ["error"], "application": "unknown"}),
+                    Duration::from_secs(2),
+                )
+            }
+        };
+        let result = {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{output}").and_then(|_| stdout.flush())
+        };
+        if let Err(error) = result {
+            return if error.kind() == io::ErrorKind::BrokenPipe {
+                Ok(())
+            } else {
+                Err(error.to_string())
+            };
+        }
+        std::thread::sleep(delay);
+    }
+}
+
+fn frame(
+    config: &Config,
+    state: &HardwareState,
+    engine: &mut AutoEngine,
+    path: &Path,
+) -> serde_json::Value {
+    let decision = engine.recommend(state, &config.auto);
+    let recommendation = if config.active_mode == Mode::Auto
+        && engine.cpu_usage().is_some()
+        && state.gpu_error.is_none()
+    {
         Some((decision.target_mode, decision.reason))
     } else {
         None
     };
-    println!("{}", status_json(config, &state, recommendation));
+    status_json(config, state, recommendation, engine.cpu_usage(), path)
 }
 
 fn status_json(
     config: &Config,
     state: &HardwareState,
     recommendation: Option<(Mode, String)>,
+    cpu_usage: Option<f32>,
+    source: &Path,
 ) -> serde_json::Value {
     let mode = config.active_mode;
     let class_name = match mode {
@@ -29,11 +103,44 @@ fn status_json(
         Mode::Turbo => "turbo",
         Mode::Auto => "auto",
     };
-    let text = format!("⚡ {} {}", mode.icon(), mode);
+    let mut classes = vec![class_name.to_string()];
+    let mut label = mode.to_string();
+    if let Some((target, _)) = &recommendation {
+        label = format!("Auto→{target}");
+        classes.push(format!(
+            "recommended-{}",
+            target.to_string().to_ascii_lowercase()
+        ));
+    }
+    if state.gpu_error.is_some() {
+        classes.push("error".into());
+    }
+    if cpu_usage.is_none() {
+        classes.push("warming".into());
+    }
+    let application = if Privilege::is_root() {
+        "unconfirmed"
+    } else {
+        "monitor-only"
+    };
+    classes.push(application.into());
+    let gpu_label = state
+        .gpu
+        .as_ref()
+        .map(|g| format!("{:.0}W", g.power_draw_w))
+        .unwrap_or_else(|| "GPU —".into());
+    let text = format!("⚡ {label} · {gpu_label}");
+    let recommended_mode = recommendation
+        .as_ref()
+        .map(|(m, _)| m.to_string().to_ascii_lowercase());
     let reason = recommendation
         .map(|(mode, reason)| format!("recommendation: {mode} ({reason}); not confirmed applied"))
         .unwrap_or_else(|| {
-            "Configured selection; application not confirmed by this monitor".into()
+            if mode == Mode::Auto {
+                "Auto: collecting telemetry or paused; application not confirmed".into()
+            } else {
+                "Configured selection; application not confirmed by this monitor".into()
+            }
         });
     let cpu_temp = state
         .cpu
@@ -55,16 +162,39 @@ fn status_json(
                 state.gpu_error.as_deref().unwrap_or("NVIDIA unavailable")
             )
         });
-    let tooltip = format!(
-        "Zenflow\nconfigured: {mode}\n{reason}\nCPU: {cpu_temp} | {:.0} MHz\nGPU: {gpu_status}",
-        state.cpu.avg_freq_mhz
-    );
+    let cpu_load = cpu_usage
+        .map(|v| format!("{v:.0}%"))
+        .unwrap_or_else(|| "unknown".into());
+    let monitor = if Privilege::is_root() {
+        "Read-only widget; applied hardware state unconfirmed"
+    } else {
+        "Только мониторинг (monitor only): настройки железа не применяются"
+    };
+    let tooltip = escape_markup(&format!(
+        "Zenflow\nconfigured: {mode}\n{reason}\n{monitor}\nCPU: {cpu_load} | {cpu_temp} | {:.0} MHz\nGPU: {gpu_status}\nRAM: {:.1}/{:.1} GB\nConfig: {}\nЛКМ: панель · ПКМ: выбрать Auto для мониторинга",
+        state.cpu.avg_freq_mhz,
+        state.memory.used_mb as f32 / 1024.0,
+        state.memory.total_mb as f32 / 1024.0,
+        source.display()
+    ));
     json!({
         "text": text,
         "tooltip": tooltip,
-        "class": class_name,
-        "alt": class_name
+        "class": classes,
+        "alt": class_name,
+        "configured_mode": class_name,
+        "recommended_mode": recommended_mode,
+        "application": application,
+        "cpu_usage": cpu_usage
     })
+}
+
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 #[cfg(test)]
@@ -104,10 +234,13 @@ mod tests {
             &config,
             &state,
             Some((Mode::Turbo, "synthetic workload".into())),
+            None,
+            Path::new("/fixture/config.toml"),
         );
-        assert_eq!(output["class"], "auto");
+        assert_eq!(output["configured_mode"], "auto");
+        assert_eq!(output["recommended_mode"], "turbo");
         assert!(output["text"].as_str().unwrap().contains("Auto"));
-        assert!(!output["text"].as_str().unwrap().contains("Turbo"));
+        assert!(output["text"].as_str().unwrap().contains("Auto→Turbo"));
         let tooltip = output["tooltip"].as_str().unwrap();
         assert!(tooltip.contains("recommendation: Turbo"));
         assert!(tooltip.contains("CPU: unknown"));

@@ -82,7 +82,11 @@ impl App {
     }
 
     fn tick_auto(&mut self) {
-        let decision: AutoDecision = self.auto_engine.evaluate(&self.state, &self.config.auto);
+        let decision: AutoDecision = if self.is_root {
+            self.auto_engine.evaluate(&self.state, &self.config.auto)
+        } else {
+            self.auto_engine.recommend(&self.state, &self.config.auto)
+        };
         self.auto_reason = decision.reason.clone();
 
         self.auto_effective_mode = decision.target_mode;
@@ -99,7 +103,24 @@ impl App {
 
     pub fn switch_mode(&mut self, mode: Mode) {
         if !self.is_root {
-            self.set_log("Monitor only: applying a profile requires a root-owned installation; see 'zenflow setup'.".into());
+            let result = (|| -> Result<(), String> {
+                let _lock =
+                    ApplicationLock::acquire(&self.config_path).map_err(|e| e.to_string())?;
+                let mut config = Config::load_from(&self.config_path)?;
+                config.active_mode = mode;
+                config
+                    .save_to(&self.config_path)
+                    .map_err(|e| e.to_string())?;
+                self.config = config;
+                self.auto_engine = AutoEngine::new(mode);
+                self.auto_effective_mode = mode;
+                self.auto_reason = "Ожидание замера нагрузки".into();
+                Ok(())
+            })();
+            self.set_log(match result {
+                Ok(()) => format!("Выбран {mode}: только мониторинг, настройки железа не изменены"),
+                Err(error) => error,
+            });
             return;
         }
         let _application_lock = match ApplicationLock::acquire(&self.config_path) {
@@ -122,6 +143,7 @@ impl App {
                 return;
             }
             self.auto_engine = AutoEngine::new(Mode::Active);
+            self.auto_engine.warm_up();
             self.auto_engine
                 .evaluate(&self.state, &self.config.auto)
                 .target_mode

@@ -1,0 +1,31 @@
+#!/bin/sh
+# Installed root-owned. No paths, environment settings or arbitrary commands accepted.
+set -u
+if [ "$#" -ne 1 ]; then
+    printf '%s\n' 'Usage: zenflow-apply chill|active|turbo|auto|tui|auto-panel' >&2
+    exit 2
+fi
+case "$1" in
+    chill|active|turbo|auto|tui|auto-panel) action=$1 ;;
+    *) printf '%s\n' 'Unknown Zenflow action' >&2; exit 2 ;;
+esac
+if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+    printf '%s\n' 'Use zenflow to authorize hardware changes.' >&2
+    exit 1
+fi
+binary=/usr/local/libexec/zenflow
+run_binary() { /usr/bin/env -i HOME=/root PATH=/usr/bin:/bin LC_ALL=C TERM=xterm-256color "$binary" "$@"; }
+finish() {
+    if [ -f /etc/zenflow/config.toml ]; then /usr/bin/chmod 0644 /etc/zenflow/config.toml; fi
+}
+trap finish EXIT
+case "$action" in
+    tui|auto-panel)
+        # A root-owned lock prevents parallel tuning panels across users.
+        umask 077
+        exec 9>/run/zenflow-panel.lock
+        /usr/bin/flock -n 9 || { printf '%s\n' 'A Zenflow tuning panel is already open.' >&2; exit 1; }
+        run_binary "$action" ;;
+    *) run_binary set "$action" ;;
+esac
+exit "$?"
