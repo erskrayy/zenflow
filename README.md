@@ -7,22 +7,19 @@ NVIDIA device's supported power range. Existing profiles are preserved on upgrad
 
 ## Release installation
 
-The development prerelease is `v0.1.0-dev.1` in
-[`erskrayy/zenflow`](https://github.com/erskrayy/zenflow/releases/tag/v0.1.0-dev.1).
+The development prerelease is `v0.1.0-dev.2` in
+[`erskrayy/zenflow`](https://github.com/erskrayy/zenflow/releases/tag/v0.1.0-dev.2).
 Use the pinned tag below: GitHub's `releases/latest` endpoint excludes prereleases.
 This is an early development build; review the hardware support and limitations below.
 
 ```sh
-curl -fsSLo install-zenflow.sh https://github.com/erskrayy/zenflow/releases/download/v0.1.0-dev.1/install.sh
-less install-zenflow.sh
-bash install-zenflow.sh --repo erskrayy/zenflow --version v0.1.0-dev.1
+curl -fsSL https://github.com/erskrayy/zenflow/releases/download/v0.1.0-dev.2/install.sh | bash
 ```
 
-The one-line form, after reviewing/trusting the publisher, is:
-
-```sh
-curl -fsSL https://github.com/erskrayy/zenflow/releases/download/v0.1.0-dev.1/install.sh | bash -s -- --repo erskrayy/zenflow --version v0.1.0-dev.1
-```
+The installer starts immediately in the terminal, downloads and verifies the
+package, then requests administrator authorization for installation. The repository
+and dev version are already set; no additional arguments or text viewer are needed.
+Use `--repo` and `--version` only to override those defaults.
 
 The bootstrap downloads a ready-made `x86_64-unknown-linux-musl` package and checks
 its SHA-256 against the manifest from the same HTTPS release before extraction.
@@ -78,8 +75,7 @@ ZenflowCard {
 Replace the two QML names above with the existing control center's palette and
 open-state objects. Close the shell's exclusive keyboard overlay on
 `actionRequested` so polkit can receive input. The installer does not patch
-`ControlCenter.qml`, `GamePanel.qml`, or key bindings. In particular **Super+G is
-unchanged**. CPU-only telemetry and missing EPP are supported; ambiguous measured
+desktop configuration or key bindings. CPU-only telemetry and missing EPP are supported; ambiguous measured
 profiles are left unidentified rather than guessed from the selected mode.
 
 ### Building a release locally
@@ -90,7 +86,7 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl
 python3 -I -B scripts/package-release.py \
   --binary target/x86_64-unknown-linux-musl/release/zenflow \
-  --version v0.1.0-dev.1 --output dist
+  --version v0.1.0-dev.2 --output dist
 (cd dist && sha256sum -c SHA256SUMS)
 ```
 
@@ -180,9 +176,13 @@ selection validates the configuration and uses an atomic file replacement.
 
 | Profile | CPU governor / EPP | CPU maximum | NVIDIA requests |
 | --- | --- | --- | --- |
-| Chill | `powersave` / `power` | 2800 MHz | 123 W, graphics clock cap 1500 MHz, persistence off |
-| Active | `powersave` / `balance_performance` | driver-reported maximum | 130 W, reset graphics clock lock, persistence off |
-| Turbo | `performance` / `performance` | driver-reported maximum | 145 W, reset graphics clock lock, persistence on |
+| Chill | available power-saving governor / `power` if supported | unchanged | device-supported integer minimum |
+| Active | available balanced governor / `balance_performance` if supported | unchanged | midpoint of the device-supported integer range |
+| Turbo | available performance governor / `performance` if supported | unchanged | device-supported integer maximum |
+
+These profiles are generated from the detected hardware during a new installation.
+GPU clocks and persistence remain unchanged. If no supported NVIDIA power range is
+available, generated profiles omit GPU settings. Existing configurations are preserved.
 
 Availability depends on cpufreq interfaces, governor/EPP support, NVIDIA driver and
 device limits. Unsupported operations are reported. If the NVIDIA utility is absent,

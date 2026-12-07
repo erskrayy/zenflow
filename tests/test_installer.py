@@ -10,6 +10,7 @@ import io
 import os
 import subprocess
 import tarfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSET = "zenflow-x86_64-unknown-linux-musl.tar.gz"
@@ -35,12 +36,12 @@ class InstallerTests(TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def package(self):
+    def package(self, version="v0.1.0"):
         self.assertTrue((ROOT / "scripts/package-release.py").is_file(), "release packager is missing")
         binary = self.base / "zenflow"
         binary.write_text("#!/bin/sh\nif [ \"$1\" = generate-config ]; then\ncat <<'CONFIG'\n" + CONFIG + "CONFIG\nelse echo 'zenflow 0.1.0'; fi\n")
         binary.chmod(0o755)
-        result = subprocess.run(["python3", "-I", "-B", str(ROOT / "scripts/package-release.py"), "--binary", str(binary), "--output", str(self.release), "--version", "v0.1.0", "--allow-test-fixture"], capture_output=True, text=True)
+        result = subprocess.run(["python3", "-I", "-B", str(ROOT / "scripts/package-release.py"), "--binary", str(binary), "--output", str(self.release), "--version", version, "--allow-test-fixture"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_release_packager_rejects_non_elf_binaries_by_default(self):
@@ -65,6 +66,29 @@ class InstallerTests(TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.dest / "zenflow").is_file())
         self.assertTrue((self.dest / "install-system.py").is_file())
+
+    def test_curl_pipe_bash_uses_published_repo_and_dev_version_without_arguments(self):
+        version = "v" + tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+        self.package(version)
+        published = self.base / "web/erskrayy/zenflow/releases/download" / version
+        published.mkdir(parents=True)
+        for source in self.release.iterdir():
+            (published / source.name).write_bytes(source.read_bytes())
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        env = dict(os.environ)
+        env.pop("ZENFLOW_REPO", None)
+        env.pop("ZENFLOW_VERSION", None)
+        with subprocess.Popen(["curl", "-fsSL", f"{base}/erskrayy/zenflow/releases/download/{version}/install.sh"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as download:
+            result = subprocess.run(["/bin/bash", "-s", "--", "--base-url", base, "--allow-http", "--download-only", str(self.dest)], stdin=download.stdout, capture_output=True, text=True, timeout=15, env=env)
+            download.stdout.close()
+            error = download.communicate(timeout=5)[1]
+            self.assertEqual(download.returncode, 0, error.decode())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.dest / "VERSION").read_text(), version + "\n")
+        system = self.base / "system"
+        installed = self.staged_install(system)
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self.assertEqual((system / "etc/zenflow/config.toml").read_text(), CONFIG)
 
     def test_bad_checksum_fails_without_extracting(self):
         self.package()
