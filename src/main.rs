@@ -539,6 +539,9 @@ fn print_status(config: &Config) {
             "  Частоты:      Чип {} MHz, Память {} MHz",
             gpu.clock_graphics_mhz, gpu.clock_memory_mhz
         );
+        if let Some(offset) = gpu.core_offset_mhz {
+            println!("  Core offset:  {offset:+} MHz");
+        }
         println!(
             "  Persistence:  {}",
             match gpu.persistence_mode {

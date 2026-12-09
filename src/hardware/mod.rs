@@ -2,6 +2,7 @@ pub mod amd;
 pub mod cpu;
 pub mod gpu;
 pub mod memory;
+pub mod nvml;
 
 use crate::config::ProfileConfig;
 use crate::privilege::Privilege;
@@ -104,6 +105,10 @@ impl Backend for SystemBackend {
         CpuManager::apply_profile(profile)
     }
     fn gpu(&mut self, profile: &ProfileConfig) -> Result<(), String> {
+        // Remove an offset before lowering clocks or power. Positive offsets are last.
+        if profile.gpu_core_offset_mhz == Some(0) {
+            nvml::set_core_offset(0)?;
+        }
         if let Some(power) = profile.gpu_power_limit_w {
             GpuManager::set_power_limit(power)?;
         }
@@ -112,6 +117,11 @@ impl Backend for SystemBackend {
         }
         if let Some(enabled) = profile.gpu_persistence {
             GpuManager::set_persistence(enabled)?;
+        }
+        if let Some(offset) = profile.gpu_core_offset_mhz.filter(|v| *v > 0) {
+            // Recheck temperature immediately before applying, not only in preflight.
+            GpuManager::check_offset_temperature()?;
+            nvml::set_core_offset(offset)?;
         }
         Ok(())
     }

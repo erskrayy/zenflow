@@ -295,6 +295,52 @@ impl Mode {
     }
 }
 
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+
+    #[test]
+    fn core_offset_is_preserved_and_bounded_to_small_positive_steps() {
+        let mut value = toml::Value::try_from(Config::default()).unwrap();
+        value["chill"]
+            .as_table_mut()
+            .unwrap()
+            .insert("gpu_core_offset_mhz".into(), 0.into());
+        value["active"]
+            .as_table_mut()
+            .unwrap()
+            .insert("gpu_core_offset_mhz".into(), 0.into());
+        value["turbo"]
+            .as_table_mut()
+            .unwrap()
+            .insert("gpu_core_offset_mhz".into(), 30.into());
+        let config: Config = value.clone().try_into().unwrap();
+        config.validate().unwrap();
+        let saved = toml::Value::try_from(&config).unwrap();
+        assert_eq!(
+            saved["turbo"]
+                .get("gpu_core_offset_mhz")
+                .and_then(toml::Value::as_integer),
+            Some(30)
+        );
+        for invalid in [-1, 31, 500] {
+            value["turbo"]["gpu_core_offset_mhz"] = invalid.into();
+            let config: Config = value.clone().try_into().unwrap();
+            assert!(config.validate().is_err());
+        }
+        value["turbo"]["gpu_core_offset_mhz"] = 30.into();
+        value["chill"]
+            .as_table_mut()
+            .unwrap()
+            .remove("gpu_core_offset_mhz");
+        let config: Config = value.try_into().unwrap();
+        assert!(
+            config.validate().is_err(),
+            "overclock profiles must always have a reset path"
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "ProfileConfigInput")]
 pub struct ProfileConfig {
@@ -305,6 +351,7 @@ pub struct ProfileConfig {
     pub gpu_power_limit_w: Option<u32>,
     pub gpu_lock_max_clock_mhz: Option<u32>,
     pub gpu_reset_clocks: bool,
+    pub gpu_core_offset_mhz: Option<i32>,
     pub gpu_persistence: Option<bool>,
     pub trim_memory: bool,
 }
@@ -318,6 +365,7 @@ struct ProfileConfigInput {
     gpu_power_limit_w: Option<u32>,
     gpu_lock_max_clock_mhz: Option<u32>,
     gpu_reset_clocks: Option<bool>,
+    gpu_core_offset_mhz: Option<i32>,
     gpu_persistence: Option<bool>,
     trim_memory: bool,
 }
@@ -331,6 +379,7 @@ impl From<ProfileConfigInput> for ProfileConfig {
             cpu_max_freq_mhz: value.cpu_max_freq_mhz,
             gpu_power_limit_w: value.gpu_power_limit_w,
             gpu_lock_max_clock_mhz: value.gpu_lock_max_clock_mhz,
+            gpu_core_offset_mhz: value.gpu_core_offset_mhz,
             // Old files always carried this boolean and implicitly reset clock locks.
             gpu_reset_clocks: value
                 .gpu_reset_clocks
@@ -362,8 +411,8 @@ impl Default for AutoConfig {
         Self {
             poll_interval_secs: 2,
             downscale_delay_secs: 6,
-            turbo_gpu_util: 65,
-            turbo_cpu_util: 60,
+            turbo_gpu_util: 85,
+            turbo_cpu_util: 75,
             chill_gpu_util: 15,
             chill_cpu_util: 20,
             ai_base_url: None,
@@ -453,6 +502,7 @@ impl Default for Config {
                 gpu_power_limit_w: None,
                 gpu_lock_max_clock_mhz: None,
                 gpu_reset_clocks: false,
+                gpu_core_offset_mhz: None,
                 gpu_persistence: None,
                 trim_memory: false,
             },
@@ -464,6 +514,7 @@ impl Default for Config {
                 gpu_power_limit_w: None,
                 gpu_lock_max_clock_mhz: None,
                 gpu_reset_clocks: false,
+                gpu_core_offset_mhz: None,
                 gpu_persistence: None,
                 trim_memory: false,
             },
@@ -475,6 +526,7 @@ impl Default for Config {
                 gpu_power_limit_w: None,
                 gpu_lock_max_clock_mhz: None,
                 gpu_reset_clocks: false,
+                gpu_core_offset_mhz: None,
                 gpu_persistence: None,
                 trim_memory: false,
             },
@@ -602,6 +654,14 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.turbo.gpu_core_offset_mhz.is_some_and(|v| v > 0)
+            && (self.chill.gpu_core_offset_mhz != Some(0)
+                || self.active.gpu_core_offset_mhz != Some(0))
+        {
+            return Err(
+                "Turbo core offset requires explicit zero offsets in Chill and Active".into(),
+            );
+        }
         if !(50..=60_000).contains(&self.refresh_interval_ms)
             || !(1..=3600).contains(&self.auto.poll_interval_secs)
             || !(1..=86_400).contains(&self.auto.downscale_delay_secs)
@@ -617,6 +677,12 @@ impl Config {
             return Err("Auto utilization thresholds must be 0..100 with chill below turbo".into());
         }
         for profile in [&self.chill, &self.active, &self.turbo] {
+            if profile
+                .gpu_core_offset_mhz
+                .is_some_and(|offset| !(0..=30).contains(&offset))
+            {
+                return Err("GPU core offset must be 0..30 MHz; zero resets the offset".into());
+            }
             let valid_token = |value: &str| {
                 !value.is_empty()
                     && value

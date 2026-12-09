@@ -24,6 +24,8 @@ pub struct AutoEngine {
     downscale_peak: Mode,
     initialized: bool,
     applied: bool,
+    thermal_limited: bool,
+    thermal_sensors: (bool, bool),
 }
 
 impl AutoEngine {
@@ -51,6 +53,8 @@ impl AutoEngine {
             downscale_peak: Mode::Chill,
             initialized: false,
             applied: false,
+            thermal_limited: false,
+            thermal_sensors: (false, false),
         }
     }
 
@@ -93,6 +97,56 @@ impl AutoEngine {
     }
 
     pub fn evaluate(&mut self, hw: &HardwareState, cfg: &AutoConfig) -> AutoDecision {
+        // Thermal downshifts take priority over process shortcuts, CPU warmup and delays.
+        // These conservative policy thresholds are not hardware damage limits.
+        let cpu_temp = hw.cpu.temperature_c.filter(|t| t.is_finite());
+        let gpu_temp = hw
+            .gpu
+            .as_ref()
+            .map(|g| g.temperature_c)
+            .filter(|t| t.is_finite());
+        let hot = cpu_temp.is_some_and(|t| t >= 85.0) || gpu_temp.is_some_and(|t| t >= 75.0);
+        let critical = cpu_temp.is_some_and(|t| t >= 95.0) || gpu_temp.is_some_and(|t| t >= 83.0);
+        if hot {
+            self.thermal_limited = true;
+            self.thermal_sensors.0 |= cpu_temp.is_some_and(|t| t >= 85.0);
+            self.thermal_sensors.1 |= gpu_temp.is_some_and(|t| t >= 75.0);
+        }
+        if self.thermal_limited {
+            let cool = cpu_temp.is_none_or(|t| t <= 78.0)
+                && gpu_temp.is_none_or(|t| t <= 68.0)
+                && (!self.thermal_sensors.0 || cpu_temp.is_some())
+                && (!self.thermal_sensors.1 || gpu_temp.is_some())
+                && hw.gpu_error.is_none();
+            if cool {
+                self.thermal_limited = false;
+                self.thermal_sensors = (false, false);
+                self.candidate_mode = self.current_applied;
+                self.candidate_start = Instant::now();
+                self.explicit_start = None;
+                self.cached_process_match = None;
+                self.last_process_refresh = Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now);
+            } else {
+                let target = if critical || self.current_applied == Mode::Chill {
+                    Mode::Chill
+                } else {
+                    Mode::Active
+                };
+                self.candidate_mode = target;
+                self.candidate_start = Instant::now();
+                self.explicit_start = None;
+                self.downscale_start = None;
+                return AutoDecision {
+                    target_mode: target,
+                    reason: format!(
+                        "Температурное ограничение: CPU {cpu_temp:?}°C, GPU {gpu_temp:?}°C; ожидание охлаждения"
+                    ),
+                    changed: !self.applied || target != self.current_applied,
+                };
+            }
+        }
         if self.last_cpu_refresh.elapsed() >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
             self.sys.refresh_cpu_all();
             self.last_cpu_refresh = Instant::now();
@@ -247,6 +301,13 @@ impl AutoEngine {
         if let Some((mode, name)) = process
             && Self::rank(*mode) >= Self::rank(metrics.0)
         {
+            if *mode == Mode::Turbo && metrics.0 == Mode::Chill {
+                return (
+                    Mode::Active,
+                    format!("Процесс {name}: ожидание измеримой нагрузки"),
+                    true,
+                );
+            }
             return (*mode, format!("Обнаружен процесс: {name}"), true);
         }
         (metrics.0, metrics.1, false)
@@ -550,6 +611,53 @@ mod tests {
     }
 
     #[test]
+    fn thermal_limit_overrides_heavy_process_and_recovers_only_after_cooling() {
+        let mut engine = AutoEngine::new(Mode::Turbo);
+        engine.mark_applied(Mode::Turbo);
+        let mut state = idle_hardware();
+        state.cpu.temperature_c = Some(86.0);
+        let decision = engine.evaluate(&state, &AutoConfig::default());
+        assert_eq!(decision.target_mode, Mode::Active);
+        assert!(
+            decision.changed,
+            "thermal downshift must bypass normal delays and CPU warmup"
+        );
+        engine.mark_applied(Mode::Active);
+        state.cpu.temperature_c = None;
+        assert!(
+            engine
+                .evaluate(&state, &AutoConfig::default())
+                .reason
+                .contains("Температур"),
+            "a disappearing hot sensor cannot prove cooling"
+        );
+        state.cpu.temperature_c = Some(82.0);
+        assert_eq!(
+            engine.evaluate(&state, &AutoConfig::default()).target_mode,
+            Mode::Active
+        );
+        state.cpu.temperature_c = Some(96.0);
+        assert_eq!(
+            engine.evaluate(&state, &AutoConfig::default()).target_mode,
+            Mode::Chill
+        );
+        state.cpu.temperature_c = Some(77.0);
+        assert!(
+            !engine
+                .evaluate(&state, &AutoConfig::default())
+                .reason
+                .contains("Температур")
+        );
+    }
+
+    #[test]
+    fn a_process_name_alone_does_not_enable_overclocking_at_idle() {
+        let process = Some((Mode::Turbo, "compiler".to_string()));
+        let signal = AutoEngine::strongest_signal(process.as_ref(), (Mode::Chill, "idle".into()));
+        assert_eq!(signal.0, Mode::Active);
+    }
+
+    #[test]
     fn configured_cpu_thresholds_drive_metric_decisions() {
         let state = idle_hardware();
         let cfg = AutoConfig {
@@ -588,6 +696,7 @@ mod tests {
             clock_graphics_mhz: 500,
             clock_memory_mhz: 1000,
             persistence_mode: Some(false),
+            core_offset_mhz: None,
         });
         let cfg = AutoConfig::default();
         assert_eq!(

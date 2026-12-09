@@ -91,7 +91,8 @@ impl AmdGpu {
     }
 
     pub fn preflight(&self, profile: &ProfileConfig) -> Result<(), String> {
-        if profile.gpu_lock_max_clock_mhz.is_some()
+        if profile.gpu_core_offset_mhz.is_some()
+            || profile.gpu_lock_max_clock_mhz.is_some()
             || profile.gpu_reset_clocks
             || profile.gpu_persistence.is_some()
         {
@@ -162,6 +163,7 @@ impl AmdGpu {
             clock_graphics_mhz: (read("freq1_input")? / 1_000_000.0) as u32,
             clock_memory_mhz: (read("freq2_input")? / 1_000_000.0) as u32,
             persistence_mode: None,
+            core_offset_mhz: None,
         })
     }
 }

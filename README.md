@@ -79,6 +79,26 @@ are not implemented. Units and fixtures follow the
 [kernel AMDGPU documentation](https://docs.kernel.org/gpu/amdgpu/thermal.html).
 AMD is tested with synthetic sysfs devices, not physical Radeon hardware.
 
+Optional NVIDIA core offsets use the system NVML library. Set
+`gpu_core_offset_mhz = 30` in `[turbo]` and `gpu_core_offset_mhz = 0` in both
+`[active]` and `[chill]`. This is an actual clock offset, separate from a power
+limit or clock cap. Values are restricted to 0..30 MHz; no voltage or memory
+overclocking is performed. The driver must support the offset API and permit
+writes. Generated profiles leave offsets unset, including on AMD. A small offset
+is not a stability guarantee; the performance gain may be negligible.
+
+Auto now requires 85% GPU or 75% total CPU utilization for metric-driven Turbo
+by default; configured thresholds remain respected. A recognized heavy process
+at idle requests Active until measurable load appears. Sustained-load upgrade
+and delayed-downshift checks remain in place. Auto immediately limits the mode
+to Active at GPU 75°C or CPU 85°C, and Chill at GPU 83°C or CPU 95°C. It permits
+Turbo again only after cooling to GPU 68°C and CPU 78°C. Positive offsets are
+also rejected when applying a profile at GPU 75°C or above. These are policy
+thresholds, not damage limits. Temperature-based downshifts require a running
+privileged Auto panel/daemon; manual Turbo is not continuously regulated, and
+closing the panel does not reset its last hardware settings. Use Active/Chill
+to explicitly remove an offset. Missing telemetry pauses normal Auto operation.
+
 ### Optional DarkShadow control-center card
 
 The release installs `zenflow-shell` in `/usr/local/bin` and the reusable card at

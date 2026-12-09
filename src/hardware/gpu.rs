@@ -21,6 +21,7 @@ pub struct GpuInfo {
     pub clock_graphics_mhz: u32,
     pub clock_memory_mhz: u32,
     pub persistence_mode: Option<bool>,
+    pub core_offset_mhz: Option<i32>,
 }
 
 pub struct GpuManager {
@@ -113,7 +114,10 @@ impl GpuManager {
         ])?;
         let text =
             std::str::from_utf8(&output.stdout).map_err(|_| "Invalid NVIDIA output encoding")?;
-        parse_info(text).map(Some)
+        parse_info(text).map(|mut info| {
+            info.core_offset_mhz = super::nvml::core_offset().ok();
+            Some(info)
+        })
     }
 
     pub fn get_info(&self) -> Option<GpuInfo> {
@@ -125,6 +129,7 @@ impl GpuManager {
             && profile.gpu_lock_max_clock_mhz.is_none()
             && !profile.gpu_reset_clocks
             && profile.gpu_persistence.is_none()
+            && profile.gpu_core_offset_mhz.is_none()
         {
             return Ok(false);
         }
@@ -145,6 +150,15 @@ impl GpuManager {
         let text =
             std::str::from_utf8(&output.stdout).map_err(|_| "Invalid NVIDIA limit encoding")?;
         validate_capabilities(text, profile)?;
+        if let Some(offset) = profile.gpu_core_offset_mhz {
+            if !(0..=30).contains(&offset) {
+                return Err("GPU core offset must be 0..30 MHz".into());
+            }
+            super::nvml::core_offset()?;
+            if offset > 0 {
+                Self::check_offset_temperature()?;
+            }
+        }
         Ok(true)
     }
 
@@ -179,6 +193,16 @@ impl GpuManager {
         Ok(())
     }
 
+    pub fn check_offset_temperature() -> Result<(), String> {
+        let gpu = Self::new()
+            .read_info()?
+            .ok_or("GPU telemetry required for core offset")?;
+        if gpu.temperature_c >= 75.0 {
+            return Err("GPU is too warm for a positive offset (75°C policy limit)".into());
+        }
+        Ok(())
+    }
+
     pub fn set_power_limit(limit_w: u32) -> Result<(), String> {
         let manager = Self::new();
         if let Some(amd) = &manager.amd {
@@ -205,7 +229,7 @@ impl GpuManager {
     }
 }
 
-fn trusted_executable(path: &Path) -> Result<PathBuf, String> {
+pub(super) fn trusted_executable(path: &Path) -> Result<PathBuf, String> {
     let resolved =
         fs::canonicalize(path).map_err(|e| format!("Trusted NVIDIA utility unavailable: {e}"))?;
     for ancestor in resolved.ancestors() {
@@ -280,6 +304,7 @@ fn parse_info(text: &str) -> Result<GpuInfo, String> {
             .map_err(|_| format!("Unavailable NVIDIA field {i}"))
     };
     let info = GpuInfo {
+        core_offset_mhz: None,
         name: fields[0].into(),
         temperature_c: number(fields[1])?,
         fan_speed_percent: fields[2].parse().ok(),
