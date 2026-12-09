@@ -159,7 +159,7 @@ fn status_json(
         .unwrap_or_else(|| {
             format!(
                 "unknown ({})",
-                state.gpu_error.as_deref().unwrap_or("NVIDIA unavailable")
+                state.gpu_error.as_deref().unwrap_or("GPU unavailable")
             )
         });
     let cpu_load = cpu_usage

@@ -1,9 +1,9 @@
 # Zenflow
 
-Linux CPU/NVIDIA profile controller with a terminal dashboard, workload-based Auto
+Linux performance profile controller for CPUs and NVIDIA/AMD GPUs, with a terminal dashboard, workload-based Auto
 selection, a foreground daemon, and Waybar/Hyprland integration. New installations
 generate profiles from the CPU governors/EPP shared by all policies and the
-NVIDIA device's supported power range. Existing profiles are preserved on upgrade.
+GPU's supported power range. Existing profiles are preserved on upgrade.
 
 ## Release installation
 
@@ -31,7 +31,8 @@ edited during installation. Replaced installed payloads are saved under
 `/var/backups/zenflow`; existing system profiles are kept.
 
 Requirements: Linux x86_64, bash, curl, tar, sha256sum, Python 3.11+ with `tomllib`,
-polkit (`pkexec`) and util-linux (`flock`). A working cpufreq interface is required
+polkit (`pkexec`) and util-linux (`flock`). AMD GPUs use the kernel `amdgpu`
+driver's sysfs/hwmon interfaces, without `nvidia-smi` or ROCm. A working cpufreq interface is required
 to generate tunable CPU profiles. NVIDIA tuning requires its working driver and
 `nvidia-smi`; a CPU-only system does not require NVIDIA tools. The optional desktop
 panel launcher uses Kitty. The static release target avoids a dependency on the
@@ -61,9 +62,22 @@ writing files or applying settings. GPU power profiles use the allowed integer
 minimum, midpoint and maximum. Clock locks and persistence are unchanged in new
 profiles. Old TOML files with explicit persistence booleans retain their historical
 GPU clock-reset behavior; new files explicitly set `gpu_reset_clocks = false`.
-GPU selection currently targets NVIDIA index 0. AMD/Intel GPU control and multi-GPU
-selection are not implemented. Unsupported sensors or driver capabilities may
+GPU selection targets NVIDIA index 0 when an NVIDIA GPU is present, otherwise the
+first AMD card exposed by `amdgpu`. Intel GPU control and multi-GPU selection are
+not implemented. Unsupported sensors or driver capabilities may
 prevent telemetry or an explicit profile setting; this is reported as an error.
+
+AMD support uses the kernel's `amdgpu` sysfs/hwmon interfaces for telemetry and
+bounded power-cap control. It currently requires GPU/VRAM utilization, VRAM size,
+temperature, power/cap and clock sensors, typically exposed by supported discrete
+Radeon cards. Missing readings are reported as unavailable and pause Auto.
+Cards/APUs without these interfaces are not fully supported. NVIDIA clock-lock,
+reset and persistence options are rejected on AMD before changing CPU settings;
+generated AMD profiles request power caps only. Existing NVIDIA-specific profiles
+must be regenerated or adapted when moving to AMD. Fan control and overclocking
+are not implemented. Units and fixtures follow the
+[kernel AMDGPU documentation](https://docs.kernel.org/gpu/amdgpu/thermal.html).
+AMD is tested with synthetic sysfs devices, not physical Radeon hardware.
 
 ### Optional DarkShadow control-center card
 
@@ -183,7 +197,7 @@ commands do not create configuration. Missing configuration uses built-in defaul
 invalid/unreadable configuration is reported rather than replaced. Saving a
 selection validates the configuration and uses an atomic file replacement.
 
-| Profile | CPU governor / EPP | CPU maximum | NVIDIA requests |
+| Profile | CPU governor / EPP | CPU maximum | GPU power requests |
 | --- | --- | --- | --- |
 | Chill | available power-saving governor / `power` if supported | unchanged | device-supported integer minimum |
 | Active | available balanced governor / `balance_performance` if supported | unchanged | midpoint of the device-supported integer range |
@@ -194,10 +208,10 @@ GPU clocks and persistence remain unchanged. If no supported NVIDIA power range 
 available, generated profiles omit GPU settings. Existing configurations are preserved.
 
 Availability depends on cpufreq interfaces, governor/EPP support, NVIDIA driver and
-device limits. Unsupported operations are reported. If the NVIDIA utility is absent,
-GPU application is skipped for CPU-only use; a present utility that fails to query a
-device or returns invalid telemetry produces an error and pauses Auto. GPU
-monitoring/application targets the first GPU; multi-GPU
+device limits. Unsupported operations are reported. CPU-only profiles leave GPU
+settings unchanged; explicit GPU requests require a supported device. Failed NVIDIA
+queries or missing/invalid AMD telemetry produce an error and pause Auto. GPU
+monitoring/application targets one GPU; multi-GPU
 policy is not implemented. Unknown sensor readings must not be treated as measured
 zero values. CPU topology and telemetry remain best-effort on unusual systems.
 

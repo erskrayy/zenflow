@@ -19,6 +19,7 @@ TERMINAL = '/usr/bin/kitty'
 NOTIFY = '/usr/bin/notify-send'
 NVIDIA = Path('/usr/bin/nvidia-smi')
 PCI = Path('/sys/bus/pci/devices')
+DRM = Path('/sys/class/drm')
 PROC = Path('/proc')
 MODES = ('chill', 'active', 'turbo', 'auto')
 
@@ -64,7 +65,7 @@ def gpu_state():
         except OSError:
             continue
     if not present:
-        return None
+        return amd_gpu_state()
     if not NVIDIA.is_file():
         raise ValueError('NVIDIA обнаружена, но nvidia-smi недоступен')
     result = subprocess.run([str(NVIDIA), '--id=0',
@@ -80,6 +81,33 @@ def gpu_state():
     if not all(math.isfinite(v) and v >= 0 for v in values) or fields[3] not in ('Enabled', 'Disabled'):
         raise ValueError('Некорректные показания NVIDIA')
     return dict(zip(('temp_c', 'power_w', 'limit_w'), values), persistence=fields[3] == 'Enabled')
+
+
+def amd_gpu_state():
+    for card in sorted(DRM.glob('card[0-9]*')):
+        if not card.name[4:].isdigit():
+            continue
+        device = card / 'device'
+        try:
+            if (device / 'vendor').read_text().strip() != '0x1002':
+                continue
+        except FileNotFoundError:
+            continue
+        if (device / 'driver').resolve().name != 'amdgpu':
+            continue
+        for hwmon in sorted((device / 'hwmon').glob('hwmon*')):
+            if (hwmon / 'name').read_text().strip() != 'amdgpu':
+                continue
+            def read(name, scale):
+                value = float((hwmon / name).read_text()) / scale
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError('Некорректные показания AMD')
+                return value
+            power = 'power1_average' if (hwmon / 'power1_average').exists() else 'power1_input'
+            return {'temp_c': read('temp1_input', 1000), 'power_w': read(power, 1000000),
+                    'limit_w': read('power1_cap', 1000000), 'persistence': None}
+        raise ValueError('Датчики AMD недоступны')
+    return None
 
 
 def observed_mode(config, policies, gpu):

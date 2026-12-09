@@ -1,3 +1,4 @@
+pub mod amd;
 pub mod cpu;
 pub mod gpu;
 pub mod memory;
@@ -147,7 +148,7 @@ fn apply_with(profile: &ProfileConfig, backend: &mut impl Backend) -> ApplyRepor
             .gpu(profile)
             .map(|_| "Requested GPU settings written".into())
     } else {
-        Ok("Skipped: NVIDIA utility/device unavailable".into())
+        Ok("Skipped: no GPU settings requested".into())
     };
     let memory_status = if gpu_status.is_err() {
         Err("Not attempted after GPU failure".into())

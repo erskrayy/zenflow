@@ -20,11 +20,13 @@ pub struct GpuInfo {
     pub memory_total_mb: u32,
     pub clock_graphics_mhz: u32,
     pub clock_memory_mhz: u32,
-    pub persistence_mode: bool,
+    pub persistence_mode: Option<bool>,
 }
 
 pub struct GpuManager {
     executable: Option<PathBuf>,
+    amd: Option<super::amd::AmdGpu>,
+    discovery_error: Option<String>,
 }
 
 impl Default for GpuManager {
@@ -42,11 +44,37 @@ impl GpuManager {
         } else {
             which::which("nvidia-smi").ok()
         };
-        Self { executable }
+        let nvidia_present = fs::read_dir("/sys/bus/pci/devices")
+            .ok()
+            .is_some_and(|entries| {
+                entries.flatten().any(|entry| {
+                    fs::read_to_string(entry.path().join("vendor"))
+                        .unwrap_or_default()
+                        .trim()
+                        == "0x10de"
+                        && fs::read_to_string(entry.path().join("class"))
+                            .unwrap_or_default()
+                            .trim()
+                            .starts_with("0x03")
+                })
+            });
+        let (amd, discovery_error) = if !nvidia_present || executable.is_none() {
+            match super::amd::AmdGpu::discover(Path::new("/sys/class/drm")) {
+                Ok(amd) => (amd, None),
+                Err(error) => (None, Some(error)),
+            }
+        } else {
+            (None, None)
+        };
+        Self {
+            executable,
+            amd,
+            discovery_error,
+        }
     }
 
     pub fn is_available(&self) -> bool {
-        self.executable.is_some()
+        self.executable.is_some() || self.amd.is_some()
     }
 
     fn command(&self, args: &[&str]) -> Result<Output, String> {
@@ -72,6 +100,9 @@ impl GpuManager {
 
     pub fn read_info(&self) -> Result<Option<GpuInfo>, String> {
         self.check_resolution()?;
+        if let Some(amd) = &self.amd {
+            return amd.read_info().map(Some);
+        }
         if !self.is_available() {
             return Ok(None);
         }
@@ -99,8 +130,12 @@ impl GpuManager {
         }
         let manager = Self::new();
         manager.check_resolution()?;
+        if let Some(amd) = &manager.amd {
+            amd.preflight(profile)?;
+            return Ok(true);
+        }
         if !manager.is_available() {
-            return Err("Explicit GPU settings require a working NVIDIA utility/device".into());
+            return Err("Explicit GPU settings require a supported GPU and driver".into());
         }
         let output = manager.command(&[
             "--id=0",
@@ -115,6 +150,9 @@ impl GpuManager {
 
     pub fn power_limits(&self) -> Result<Option<(f32, f32)>, String> {
         self.check_resolution()?;
+        if let Some(amd) = &self.amd {
+            return amd.power_limits();
+        }
         if !self.is_available() {
             return Ok(None);
         }
@@ -129,6 +167,9 @@ impl GpuManager {
     }
 
     fn check_resolution(&self) -> Result<(), String> {
+        if let Some(error) = &self.discovery_error {
+            return Err(error.clone());
+        }
         if Privilege::is_root()
             && self.executable.is_none()
             && fs::symlink_metadata("/usr/bin/nvidia-smi").is_ok()
@@ -139,7 +180,11 @@ impl GpuManager {
     }
 
     pub fn set_power_limit(limit_w: u32) -> Result<(), String> {
-        Self::new()
+        let manager = Self::new();
+        if let Some(amd) = &manager.amd {
+            return amd.set_power_limit(limit_w);
+        }
+        manager
             .command(&["--id=0", "-pl", &limit_w.to_string()])
             .map(|_| ())
     }
@@ -249,8 +294,8 @@ fn parse_info(text: &str) -> Result<GpuInfo, String> {
         clock_graphics_mhz: uint(11)?,
         clock_memory_mhz: uint(12)?,
         persistence_mode: match fields[13] {
-            "Enabled" | "enabled" => true,
-            "Disabled" | "disabled" => false,
+            "Enabled" | "enabled" => Some(true),
+            "Disabled" | "disabled" => Some(false),
             _ => return Err("Unavailable NVIDIA persistence state".into()),
         },
     };

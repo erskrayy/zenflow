@@ -587,7 +587,7 @@ mod tests {
             memory_total_mb: 8000,
             clock_graphics_mhz: 500,
             clock_memory_mhz: 1000,
-            persistence_mode: false,
+            persistence_mode: Some(false),
         });
         let cfg = AutoConfig::default();
         assert_eq!(

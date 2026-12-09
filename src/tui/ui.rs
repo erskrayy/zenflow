@@ -50,7 +50,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
             env!("CARGO_PKG_VERSION"),
             Style::default().fg(Color::DarkGray),
         ),
-        Span::raw(" — Linux CPU / NVIDIA"),
+        Span::raw(" — Linux Performance"),
     ];
     let title_p = Paragraph::new(Line::from(title_spans)).block(
         Block::default()
@@ -226,7 +226,7 @@ fn render_hardware(f: &mut Frame, app: &App, area: Rect) {
 
     // GPU Card
     let gpu_block = Block::default()
-        .title(" 🎮 ВИДЕОКАРТА (NVIDIA GPU) ")
+        .title(" 🎮 ВИДЕОКАРТА ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Green));
@@ -306,7 +306,11 @@ fn render_hardware(f: &mut Frame, app: &App, area: Rect) {
             "Частоты: Чип {} MHz, Память {} MHz  |  Persistence: {}",
             gpu.clock_graphics_mhz,
             gpu.clock_memory_mhz,
-            if gpu.persistence_mode { "ON" } else { "OFF" }
+            match gpu.persistence_mode {
+                Some(true) => "ON",
+                Some(false) => "OFF",
+                None => "N/A",
+            }
         );
         f.render_widget(
             Paragraph::new(clocks_text).style(Style::default().fg(Color::DarkGray)),
@@ -318,7 +322,7 @@ fn render_hardware(f: &mut Frame, app: &App, area: Rect) {
                 app.state
                     .gpu_error
                     .as_deref()
-                    .unwrap_or("NVIDIA telemetry unavailable"),
+                    .unwrap_or("GPU telemetry unavailable"),
             )
             .style(Style::default().fg(Color::Red)),
             gpu_inner,

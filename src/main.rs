@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
-#[command(name = "zenflow", version, about = "Linux CPU/NVIDIA profiles and workload monitoring", long_about = None)]
+#[command(name = "zenflow", version, about = "Linux performance profiles and workload monitoring", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -144,7 +144,7 @@ fn run() -> Result<(), String> {
                 .power_limits()
                 .unwrap_or_else(|error| {
                     eprintln!(
-                        "NVIDIA power limits unavailable; generating CPU-only profiles: {error}"
+                        "GPU power limits unavailable; generating CPU-only profiles: {error}"
                     );
                     None
                 });
@@ -514,7 +514,7 @@ fn print_status(config: &Config) {
     }
 
     // GPU
-    println!("{}", "\n🎮 Видеокарта (NVIDIA):".bold());
+    println!("{}", "\n🎮 Видеокарта:".bold());
     if let Some(gpu) = state.gpu {
         println!("  Модель:       {}", gpu.name);
         println!(
@@ -541,16 +541,16 @@ fn print_status(config: &Config) {
         );
         println!(
             "  Persistence:  {}",
-            if gpu.persistence_mode {
-                "Включен (ON)".green()
-            } else {
-                "Выключен (OFF)".normal()
+            match gpu.persistence_mode {
+                Some(true) => "Включен (ON)".green(),
+                Some(false) => "Выключен (OFF)".normal(),
+                None => "Не поддерживается".normal(),
             }
         );
     } else if let Some(error) = state.gpu_error {
-        println!("  NVIDIA telemetry unavailable: {error}");
+        println!("  GPU telemetry unavailable: {error}");
     } else {
-        println!("  NVIDIA utility unavailable; device presence is unknown");
+        println!("  Supported GPU telemetry unavailable");
     }
 
     // Memory

@@ -114,7 +114,8 @@ fn waybar_is_valid_json_without_creating_configuration() {
     let result = sandbox.run(&["waybar"]);
     assert!(
         result.status.success(),
-        "{}",
+        "{}: {}",
+        result.status,
         String::from_utf8_lossy(&result.stderr)
     );
     let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
@@ -142,7 +143,7 @@ fn status_distinguishes_gpu_query_failure_from_absence() {
     let result = sandbox.run(&["status"]);
     assert!(result.status.success());
     let text = String::from_utf8(result.stdout).unwrap();
-    assert!(text.contains("NVIDIA telemetry unavailable: Malformed NVIDIA record"));
+    assert!(text.contains("GPU telemetry unavailable: Malformed NVIDIA record"));
     assert!(!text.contains("NVIDIA GPU не обнаружен"));
     assert!(!sandbox.0.join(".config").exists());
 }
@@ -164,7 +165,12 @@ fn selecting_auto_is_a_monitor_preference_without_hardware_access() {
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.contains("active_mode = \"auto\""));
     let output = sandbox.run(&["waybar"]);
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["configured_mode"], "auto");
     assert_eq!(value["application"], "monitor-only");

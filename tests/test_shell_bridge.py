@@ -34,6 +34,25 @@ class BridgeTests(TestCase):
         self.assertIsNone(policies[0]["epp"])
         self.assertIsNone(temperature)
 
+    def test_amd_card_telemetry_without_nvidia(self):
+        self.bridge.DRM = self.root / 'drm'
+        self.bridge.PCI = self.root / 'pci'
+        device = self.bridge.DRM / 'card1/device'
+        hwmon = device / 'hwmon/hwmon0'
+        hwmon.mkdir(parents=True)
+        (device / 'vendor').write_text('0x1002')
+        (device / 'driver').symlink_to('/sys/bus/pci/drivers/amdgpu')
+        for name, value in {'name': 'amdgpu', 'temp1_input': '65000', 'power1_input': '125000000', 'power1_cap': '200000000'}.items():
+            (hwmon / name).write_text(value)
+        gpu = self.bridge.gpu_state()
+        self.assertEqual(gpu['temp_c'], 65)
+        self.assertEqual(gpu['power_w'], 125)
+        self.assertEqual(gpu['limit_w'], 200)
+        self.assertIsNone(gpu['persistence'])
+        (hwmon / 'power1_cap').write_text('NaN')
+        with self.assertRaises(ValueError):
+            self.bridge.gpu_state()
+
     def test_cpu_only_profile_can_be_confirmed_without_gpu_or_epp(self):
         config = {"turbo": {"cpu_governor": "performance"}}
         policies = [{"governor": "performance", "max_khz": 4100000, "hardware_max_khz": 4100000, "epp": None}]

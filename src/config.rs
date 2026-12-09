@@ -499,7 +499,7 @@ impl Config {
                 let high = max.floor() as u32;
                 Some([low, low + (high - low) / 2, high])
             }
-            Some(_) => return Err("Invalid NVIDIA power range".into()),
+            Some(_) => return Err("Invalid GPU power range".into()),
             None => None,
         };
         let mut config = Self::default();
