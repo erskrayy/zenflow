@@ -146,15 +146,20 @@ def state():
             'gpu_temp_c': None, 'gpu_power_w': None, 'gpu_limit_w': None,
             'busy': False, 'error': ''}
     if data['available']:
+        config = None
         try:
             config = read_config()
             data['configured_mode'] = config.get('active_mode', '')
+            data['auto_running'] = config.get('active_mode') == 'auto' and auto_running()
+        except (OSError, ValueError, KeyError) as error:
+            data['error'] = str(error)
+        try:
             policies, data['cpu_temp_c'] = cpu_state()
             gpu = gpu_state()
             if gpu:
                 data.update(gpu_temp_c=gpu['temp_c'], gpu_power_w=gpu['power_w'], gpu_limit_w=gpu['limit_w'])
-            data['observed_mode'] = observed_mode(config, policies, gpu)
-            data['auto_running'] = config.get('active_mode') == 'auto' and auto_running()
+            if config is not None:
+                data['observed_mode'] = observed_mode(config, policies, gpu)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             data['error'] = str(error)
     action = action_state()

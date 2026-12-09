@@ -48,6 +48,10 @@ class DesktopVisibilityTests(unittest.TestCase):
         self.monitors[0]["disabled"] = True
         self.assertFalse(self.module.desktop_visible(self.monitors, [], "DP-2"))
 
+    def test_sleeping_monitor_hides_widget(self):
+        self.monitors[0]["dpmsStatus"] = False
+        self.assertFalse(self.module.desktop_visible(self.monitors, [], "DP-2"))
+
 
 if __name__ == "__main__":
     unittest.main()

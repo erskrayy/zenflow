@@ -204,7 +204,9 @@ an unsampled first reading cannot trigger application. GPU utilization is evalua
 independently of wattage so an existing power/clock cap cannot trap Auto in Chill.
 A known process must not mask higher measured load. Upgrades require 600 ms for
 process signals or 5 s for metric-only signals;
-downscaling requires at least 20 s (or a larger configured delay). The initial
+downscaling requires at least 20 s (or a larger configured delay). The
+downscale interval tolerates alternating lower load levels and selects the highest
+level seen during that interval; load returning to the current level cancels it. The initial
 decision is immediate. Load thresholds and poll/downscale intervals are validated;
 recommendations are acknowledged as applied only after a successful application.
 Telemetry interruptions restart stabilization. Short-lived process detection and
@@ -240,7 +242,7 @@ existing Waybar `modules-right` array and configure:
   "format": "{}",
   "tooltip": true,
   "on-click": "kitty -e zenflow tui",
-  "on-click-right": "zenflow select auto"
+  "on-click-right": "kitty --class zenflow -e zenflow auto-panel"
 }
 ```
 
@@ -290,7 +292,7 @@ settings:
     "format": "{}",
     "tooltip": true,
     "on-click": "kitty --class zenflow -e zenflow tui",
-    "on-click-right": "zenflow select auto"
+    "on-click-right": "kitty --class zenflow -e zenflow auto-panel"
   }
 }
 ```

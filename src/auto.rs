@@ -20,6 +20,8 @@ pub struct AutoEngine {
     last_cpu_refresh: Instant,
     cpu_usage: Option<f32>,
     explicit_start: Option<Instant>,
+    downscale_start: Option<Instant>,
+    downscale_peak: Mode,
     initialized: bool,
     applied: bool,
 }
@@ -45,6 +47,8 @@ impl AutoEngine {
             last_cpu_refresh: Instant::now(),
             cpu_usage: None,
             explicit_start: None,
+            downscale_start: None,
+            downscale_peak: Mode::Chill,
             initialized: false,
             applied: false,
         }
@@ -74,6 +78,7 @@ impl AutoEngine {
         if decision.changed {
             self.current_applied = decision.target_mode;
             self.applied = true;
+            self.downscale_start = None;
         }
         decision
     }
@@ -83,6 +88,7 @@ impl AutoEngine {
         if mode.is_concrete() {
             self.current_applied = mode;
             self.applied = true;
+            self.downscale_start = None;
         }
     }
 
@@ -97,6 +103,7 @@ impl AutoEngine {
             self.candidate_mode = self.current_applied;
             self.candidate_start = Instant::now();
             self.explicit_start = None;
+            self.downscale_start = None;
             self.cached_process_match = None;
             self.last_process_refresh = Instant::now()
                 .checked_sub(Duration::from_secs(10))
@@ -170,6 +177,17 @@ impl AutoEngine {
         }
 
         let is_upgrade = Self::rank(raw_candidate) > Self::rank(self.current_applied);
+        let is_downscale = Self::rank(raw_candidate) < Self::rank(self.current_applied);
+        if is_downscale {
+            if self.downscale_start.is_none() {
+                self.downscale_start = Some(now);
+                self.downscale_peak = raw_candidate;
+            } else if Self::rank(raw_candidate) > Self::rank(self.downscale_peak) {
+                self.downscale_peak = raw_candidate;
+            }
+        } else {
+            self.downscale_start = None;
+        }
         let required_duration = if is_upgrade {
             // General CPU/GPU metric spike -> require sustained 5 seconds of load
             Duration::from_secs(5)
@@ -183,12 +201,19 @@ impl AutoEngine {
             && self
                 .explicit_start
                 .is_some_and(|start| now.duration_since(start) >= Duration::from_millis(600));
+        let downscale_ready = self.downscale_start.is_some_and(|start| {
+            now.duration_since(start) >= Duration::from_secs(cfg.downscale_delay_secs.max(20))
+        });
 
         let changed = !self.applied
             || (raw_candidate != self.current_applied
                 && (process_ready
-                    || now.duration_since(self.candidate_start) >= required_duration));
-        let target_mode = if changed {
+                    || downscale_ready
+                    || (is_upgrade
+                        && now.duration_since(self.candidate_start) >= required_duration)));
+        let target_mode = if changed && self.applied && is_downscale {
+            self.downscale_peak
+        } else if changed {
             raw_candidate
         } else {
             self.current_applied
@@ -394,6 +419,73 @@ mod tests {
                 swap_used_mb: 0,
             },
         }
+    }
+
+    #[test]
+    fn returning_load_cancels_downscale_and_success_starts_a_fresh_interval() {
+        let mut engine = AutoEngine::new(Mode::Turbo);
+        let cfg = AutoConfig::default();
+        let now = Instant::now();
+        engine.consider_candidate(Mode::Turbo, "initial".into(), false, &cfg, now);
+        engine.mark_applied(Mode::Turbo);
+        let delay = cfg.downscale_delay_secs.max(20);
+        for (seconds, mode) in [
+            (1, Mode::Active),
+            (delay, Mode::Turbo),
+            (delay + 1, Mode::Chill),
+        ] {
+            assert!(
+                !engine
+                    .consider_candidate(
+                        mode,
+                        "load".into(),
+                        false,
+                        &cfg,
+                        now + Duration::from_secs(seconds)
+                    )
+                    .changed
+            );
+        }
+        let later = now + Duration::from_secs(2 * delay + 1);
+        let decision = engine.consider_candidate(Mode::Chill, "idle".into(), false, &cfg, later);
+        assert!(decision.changed);
+        assert_eq!(decision.target_mode, Mode::Chill);
+        engine.mark_applied(Mode::Chill);
+        assert!(engine.downscale_start.is_none());
+    }
+
+    #[test]
+    fn downscale_survives_alternating_lower_load_levels() {
+        let mut engine = AutoEngine::new(Mode::Turbo);
+        let cfg = AutoConfig::default();
+        let now = Instant::now();
+        engine.consider_candidate(Mode::Turbo, "initial".into(), false, &cfg, now);
+        engine.mark_applied(Mode::Turbo);
+        let mut decision = None;
+        for seconds in 1..=cfg.downscale_delay_secs.max(20) + 1 {
+            let mode = if seconds % 2 == 0 {
+                Mode::Chill
+            } else {
+                Mode::Active
+            };
+            decision = Some(engine.consider_candidate(
+                mode,
+                "lower demand".into(),
+                false,
+                &cfg,
+                now + Duration::from_secs(seconds),
+            ));
+        }
+        let decision = decision.unwrap();
+        assert!(
+            decision.changed,
+            "continuous lower demand must eventually leave Turbo"
+        );
+        assert_eq!(
+            decision.target_mode,
+            Mode::Active,
+            "use the highest demand during the quiet interval"
+        );
     }
 
     #[test]
@@ -710,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn fluctuating_candidates_restart_downscale_delay() {
+    fn fluctuating_lower_candidates_downscale_to_the_highest_recent_demand() {
         let mut engine = AutoEngine::new(Mode::Turbo);
         let cfg = AutoConfig {
             downscale_delay_secs: 30,
@@ -734,8 +826,8 @@ mod tests {
             &cfg,
             now + Duration::from_secs(30),
         );
-        assert!(!result.changed);
-        assert_eq!(result.target_mode, Mode::Turbo);
+        assert!(result.changed);
+        assert_eq!(result.target_mode, Mode::Active);
     }
 
     #[test]

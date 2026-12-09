@@ -172,9 +172,11 @@ class InstallerTests(TestCase):
         self.assertEqual(config.read_text(), CONFIG)
         original = CONFIG + "\n# keep my existing settings\n"
         config.write_text(original)
+        config.chmod(0o600)  # Older privileged builds saved profiles privately.
         second = self.staged_install(dest)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(config.read_text(), original)
+        self.assertEqual(config.stat().st_mode & 0o777, 0o644)
         self.assertEqual((dest / "usr/local/libexec/zenflow").stat().st_mode & 0o777, 0o755)
         self.assertFalse((dest / "home").exists())
 

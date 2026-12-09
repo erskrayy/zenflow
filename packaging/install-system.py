@@ -90,6 +90,10 @@ def install(payload, root):
         replace_file(root / relative, (payload / source).read_bytes(), source not in {'VERSION', 'ZenflowCard.qml'})
     if generated is not None:
         replace_file(config, generated)
+    else:
+        # Older builds saved this root-owned, non-secret configuration as 0600.
+        # Desktop status readers need access after upgrades as well as fresh installs.
+        config.chmod(0o644)
     print(f'Installed Zenflow under {root}; existing configuration preserved. No hardware settings applied.')
     print('Use zenflow status; zenflow chill|active|turbo|auto; zenflow tui. Continuous Auto requires an open tuning panel.')
 

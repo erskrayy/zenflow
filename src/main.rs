@@ -608,7 +608,7 @@ fn print_hyprland_config() {
     "format": "{{}}",
     "tooltip": true,
     "on-click": "kitty -e zenflow tui",
-    "on-click-right": "zenflow select auto"
+    "on-click-right": "kitty --class zenflow -e zenflow auto-panel"
 }}"#
     );
     println!(

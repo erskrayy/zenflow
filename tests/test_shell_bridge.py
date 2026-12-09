@@ -69,6 +69,17 @@ class BridgeTests(TestCase):
         self.assertIsNone(result["gpu_limit_w"])
         self.assertIn("sensors unavailable", result["error"])
 
+    def test_unreadable_config_does_not_hide_working_sensors(self):
+        self.bridge.WRAPPER = self.command("wrapper", "exit 0")
+        self.bridge.CONFIG = self.root / "config.toml"
+        self.bridge.CONFIG.touch()
+        with mock.patch.object(self.bridge, "read_config", side_effect=PermissionError("config unreadable")), mock.patch.object(self.bridge, "cpu_state", return_value=([], 45)), mock.patch.object(self.bridge, "gpu_state", return_value={"temp_c": 60, "power_w": 80, "limit_w": 145}):
+            result = self.bridge.state()
+        self.assertEqual(result["cpu_temp_c"], 45)
+        self.assertEqual(result["gpu_temp_c"], 60)
+        self.assertEqual(result["observed_mode"], "")
+        self.assertIn("config unreadable", result["error"])
+
     def command(self, name, body):
         path = self.root / name
         path.write_text("#!/bin/sh\n" + body + "\n")

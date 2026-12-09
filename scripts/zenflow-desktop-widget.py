@@ -14,7 +14,7 @@ import sys
 
 def desktop_visible(monitors, clients, output):
     monitor = next((m for m in monitors if m["name"] == output), None)
-    if monitor is None or monitor.get("disabled", False):
+    if monitor is None or monitor.get("disabled", False) or not monitor.get("dpmsStatus", True):
         return False
     workspaces = {monitor["activeWorkspace"]["id"]}
     special = monitor.get("specialWorkspace", {}).get("id", 0)
