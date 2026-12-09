@@ -62,6 +62,12 @@ def authorized(uid, session):
 
 
 def main(args):
+    if len(args) == 2 and args[0] == 'check-user':
+        uid = str(pwd.getpwnam(args[1]).pw_uid)
+        valid = any(authorized(uid, path.name[len(uid) + 1:])
+                    for path in GRANTS.glob(uid + '-*'))
+        print('yes' if valid else 'no')
+        return 0
     if len(args) == 3 and args[0] == 'check':
         uid = str(pwd.getpwnam(args[1]).pw_uid)
         print('yes' if authorized(uid, args[2]) else 'no')

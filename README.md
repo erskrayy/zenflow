@@ -50,8 +50,9 @@ zenflow unlock                # authorize profile changes until this login sessi
 
 `zenflow unlock` requests administrator approval once for the active local login
 session. Later Zenflow profile changes in that session do not prompt again. The
-grant is tied to logind's session identity and expires on logout or reboot; other
-users and inactive/remote sessions do not inherit it. Add `zenflow unlock` to your
+grant is tied to logind's session identity and expires on logout or reboot. Programs
+running as that user, including desktop user services, can use the grant while the
+authorized local session is active; other users cannot. Add `zenflow unlock` to your
 desktop's login autostart to receive the prompt when you sign in. It does not
 grant permission to run arbitrary commands as root.
 

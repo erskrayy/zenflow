@@ -5,6 +5,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 import subprocess
+import contextlib
+import io
+import pwd
+import os
 
 
 class SessionAuthTests(TestCase):
@@ -27,6 +31,18 @@ class SessionAuthTests(TestCase):
         with TemporaryDirectory() as directory:
             self.auth.GRANTS = Path(directory)
             self.assertFalse(self.auth.authorized('1000', '3'))
+
+    def test_user_services_use_only_a_still_active_session_grant(self):
+        uid = str(os.getuid())
+        user = pwd.getpwuid(os.getuid()).pw_name
+        with TemporaryDirectory() as directory:
+            self.auth.GRANTS = Path(directory)
+            (self.auth.GRANTS / (uid + '-9')).write_text('fixture')
+            for valid, expected in [(True, 'yes'), (False, 'no')]:
+                output = io.StringIO()
+                with mock.patch.object(self.auth, 'authorized', return_value=valid), contextlib.redirect_stdout(output):
+                    self.auth.main(['check-user', user])
+                self.assertEqual(output.getvalue().strip(), expected)
 
     def test_only_active_local_session_owned_by_caller_can_unlock(self):
         healthy = 'User=1000\nRemote=no\nActive=yes\nType=wayland\nLeader=42\nTimestampMonotonic=9000\n'
