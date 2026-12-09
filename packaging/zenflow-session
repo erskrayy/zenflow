@@ -1,0 +1,82 @@
+#!/usr/bin/python3 -I
+"""Root grants a narrow Zenflow authorization for one local logind session."""
+from pathlib import Path
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+GRANTS = Path('/run/zenflow-authorizations')
+
+
+def protected(path):
+    for part in (path, *path.parents):
+        info = part.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            return False
+    return True
+
+
+def session_identity(uid, session):
+    if not uid.isdecimal() or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', session):
+        raise ValueError('Invalid session')
+    result = subprocess.run(['/usr/bin/loginctl', 'show-session', session,
+                             '-p', 'User', '-p', 'Remote', '-p', 'Active',
+                             '-p', 'TimestampMonotonic', '-p', 'Leader', '-p', 'Type'],
+                            capture_output=True, text=True, timeout=3,
+                            env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+    if result.returncode:
+        raise ValueError('Session has ended')
+    values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    if (values.get('User') != uid or values.get('Remote') != 'no'
+            or values.get('Active') != 'yes' or values.get('Type') not in ('wayland', 'x11', 'tty')
+            or not values.get('TimestampMonotonic', '').isdecimal()
+            or not values.get('Leader', '').isdecimal()):
+        raise ValueError('An active local session is required')
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    return ':'.join((boot, uid, values['Leader'], values['TimestampMonotonic']))
+
+
+def grant(uid, session):
+    identity = session_identity(uid, session)
+    GRANTS.mkdir(mode=0o755, exist_ok=True)
+    if not protected(GRANTS):
+        raise ValueError('Unprotected authorization directory')
+    path = GRANTS / (uid + '-' + session)
+    # Only root can create or replace entries in this directory.
+    if path.exists() and not protected(path):
+        raise ValueError('Unprotected authorization file')
+    path.write_text(identity)
+    path.chmod(0o644)
+
+
+def authorized(uid, session):
+    try:
+        identity = session_identity(uid, session)
+        path = GRANTS / (uid + '-' + session)
+        return protected(path) and path.read_text() == identity
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def main(args):
+    if len(args) == 3 and args[0] == 'check':
+        uid = str(pwd.getpwnam(args[1]).pw_uid)
+        print('yes' if authorized(uid, args[2]) else 'no')
+        return 0
+    if len(args) == 2 and args[0] == 'unlock' and os.geteuid() == 0:
+        uid = os.environ.get('PKEXEC_UID', '')
+        grant(uid, args[1])
+        print('Zenflow unlocked for this login session.')
+        return 0
+    raise ValueError('Usage: zenflow-session unlock SESSION | check UID SESSION')
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print('Zenflow: ' + str(error), file=sys.stderr)
+        raise SystemExit(1)

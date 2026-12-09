@@ -48,6 +48,9 @@ def main():
         'zenflow-wrapper': root / 'packaging/zenflow',
         'zenflow-apply': root / 'packaging/zenflow-apply',
         'zenflow-shell': root / 'integrations/darkshadow/zenflow-shell',
+        'zenflow-session': root / 'packaging/zenflow-session',
+        'org.zenflow.policy': root / 'packaging/org.zenflow.policy',
+        '50-zenflow-session.rules': root / 'packaging/50-zenflow-session.rules',
         'ZenflowCard.qml': root / 'integrations/darkshadow/ZenflowCard.qml',
         'install-system.py': root / 'packaging/install-system.py',
     }

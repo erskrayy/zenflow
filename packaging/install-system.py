@@ -14,6 +14,9 @@ FILES = {
     'zenflow-wrapper': 'usr/local/bin/zenflow',
     'zenflow-apply': 'usr/local/libexec/zenflow-apply',
     'zenflow-shell': 'usr/local/bin/zenflow-shell',
+    'zenflow-session': 'usr/local/libexec/zenflow-session',
+    'org.zenflow.policy': 'usr/share/polkit-1/actions/org.zenflow.policy',
+    '50-zenflow-session.rules': 'etc/polkit-1/rules.d/50-zenflow-session.rules',
     'ZenflowCard.qml': 'usr/local/share/zenflow/darkshadow/ZenflowCard.qml',
     'VERSION': 'usr/local/share/zenflow/VERSION',
 }
@@ -87,7 +90,7 @@ def install(payload, root):
         print(f'Previous installed payload saved to {backup}')
     for source, relative in FILES.items():
         check_path(root / relative, protected)
-        replace_file(root / relative, (payload / source).read_bytes(), source not in {'VERSION', 'ZenflowCard.qml'})
+        replace_file(root / relative, (payload / source).read_bytes(), source not in {'VERSION', 'ZenflowCard.qml', 'org.zenflow.policy', '50-zenflow-session.rules'})
     if generated is not None:
         replace_file(config, generated)
     else:
@@ -102,12 +105,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('payload', type=Path)
     parser.add_argument('--destdir', type=Path, default=Path('/'), help='Unprivileged packaging test destination')
+    parser.add_argument('--unlock-session', help='Authorize the installing local login session')
     args = parser.parse_args()
     previous_umask = os.umask(0o022)
     try:
         # Do not resolve destination symlinks before check_path can reject them.
         root = Path(os.path.abspath(args.destdir))
         install(args.payload.absolute(), root)
+        if args.unlock_session:
+            if root != Path('/') or os.geteuid() != 0:
+                raise ValueError('Session unlock requires system installation')
+            subprocess.run(['/usr/local/libexec/zenflow-session', 'unlock', args.unlock_session], check=True)
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'Zenflow: {error}', file=sys.stderr)

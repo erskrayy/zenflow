@@ -59,7 +59,7 @@ for line in (root/'SHA256SUMS').read_text().splitlines():
     if match and match[2]==name: entries.append(match[1].lower())
 if len(entries)!=1 or hashlib.sha256((root/name).read_bytes()).hexdigest()!=entries[0]:
     sys.exit('Zenflow: release checksum verification failed')
-allowed={'zenflow','zenflow-wrapper','zenflow-apply','zenflow-shell','ZenflowCard.qml','VERSION','install-system.py'}
+allowed={'zenflow','zenflow-wrapper','zenflow-apply','zenflow-shell','zenflow-session','org.zenflow.policy','50-zenflow-session.rules','ZenflowCard.qml','VERSION','install-system.py'}
 with tarfile.open(root/name,'r:gz') as archive:
     members=archive.getmembers()
     if len(members)!=len(allowed) or {m.name for m in members}!=allowed or any(not m.isfile() or m.size>268435456 for m in members) or sum(m.size for m in members)>268435456:
@@ -69,7 +69,7 @@ with tarfile.open(root/name,'r:gz') as archive:
         data=archive.extractfile(member).read()
         path=output/member.name
         path.write_bytes(data)
-        path.chmod(0o755 if member.name in {'zenflow','zenflow-wrapper','zenflow-apply','zenflow-shell','install-system.py'} else 0o644)
+        path.chmod(0o755 if member.name in {'zenflow','zenflow-wrapper','zenflow-apply','zenflow-shell','zenflow-session','install-system.py'} else 0o644)
 print('Release checksum and archive contents verified.')
 PY
 if [[ -n $destination ]]; then

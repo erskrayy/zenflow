@@ -45,7 +45,15 @@ zenflow turbo
 zenflow auto                  # applies one recommendation
 zenflow tui                   # continuous Auto while its panel is open and Auto selected
 zenflow auto-panel            # one authorization: choose Auto and keep its panel open
+zenflow unlock                # authorize profile changes until this login session ends
 ```
+
+`zenflow unlock` requests administrator approval once for the active local login
+session. Later Zenflow profile changes in that session do not prompt again. The
+grant is tied to logind's session identity and expires on logout or reboot; other
+users and inactive/remote sessions do not inherit it. Add `zenflow unlock` to your
+desktop's login autostart to receive the prompt when you sign in. It does not
+grant permission to run arbitrary commands as root.
 
 `zenflow generate-config` prints a new hardware-adapted TOML configuration without
 writing files or applying settings. GPU power profiles use the allowed integer
@@ -336,16 +344,14 @@ A safer deployment boundary requires all of the following administrator work:
    governors, frequency and power limits. Do not load a user's TOML into root tuning.
 3. Review trusted NVIDIA executable resolution and the launch environment. Do not
    run privileged commands through a user-controlled PATH, shell, plugin or script.
-4. Choose a narrow authorization boundary. A separately audited helper accepting
-   only fixed profile identifiers and a root-owned system unit are possible designs;
-   neither a privilege-granting helper nor polkit policy is shipped here. Avoid
-   generic root access to the whole CLI and never grant blanket passwordless access.
+4. Review the installed fixed-action `zenflow-apply` helper and `org.zenflow` polkit
+   policy. Optional `zenflow unlock` grants only those actions to the current active
+   local login session. It does not authorize arbitrary commands or user binaries.
 5. Perform supervised hardware acceptance and decide an explicit rollback profile
    before enabling unattended application. Review service ordering, single-instance
    ownership, shutdown behavior and logging. Preserve the previous executable and
    configuration so an administrator can stop the new controller and restore them.
 
-This is a deployment design, not a ready-to-install privilege policy. Production
-authorization, service installation, performance, thermals, hardware writes and
+Production authorization, service installation, performance, thermals, hardware writes and
 hardware rollback require separate review and testing. Build and automated test
 commands do not modify an existing installation or any system authorization.

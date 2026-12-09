@@ -1,0 +1,11 @@
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.zenflow.apply" || !subject.local || !subject.active
+            || !subject.session || action.lookup("user") !== "root") return;
+    try {
+        var result = polkit.spawn(["/usr/local/libexec/zenflow-session", "check",
+                                   subject.user, subject.session]);
+        if (result.trim() === "yes") return polkit.Result.YES;
+    } catch (error) {
+        // Missing or expired grants fall back to normal administrator authorization.
+    }
+});

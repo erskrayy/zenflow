@@ -3,12 +3,21 @@
 set -u
 binary=/usr/local/libexec/zenflow
 helper=/usr/local/libexec/zenflow-apply
+unlock_session() {
+    if [ -z "${XDG_SESSION_ID-}" ]; then
+        printf '%s\n' 'Zenflow: no login session found' >&2
+        return 1
+    fi
+    /usr/bin/pkexec /usr/local/libexec/zenflow-session unlock "$XDG_SESSION_ID"
+}
 apply_profile() {
     /usr/bin/pkexec "$helper" "$1" || return "$?"
     selection=$(/usr/bin/python3 -I -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("/etc/zenflow/config.toml").read_text())["active_mode"])') || return 1
     "$binary" select "$selection" >/dev/null
 }
 case "${1-}" in
+    unlock)
+        if [ "$#" -eq 1 ]; then unlock_session; exit "$?"; fi ;;
     chill|active|turbo|auto|tui|auto-panel)
         if [ "$#" -eq 1 ]; then apply_profile "$1"; exit "$?"; fi ;;
     set)
