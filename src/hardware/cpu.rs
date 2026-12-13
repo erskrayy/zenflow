@@ -201,6 +201,41 @@ impl CpuManager {
         let plan = plan_profile(Path::new("/sys/devices/system/cpu"), profile)?;
         write_plan(&plan)
     }
+
+    pub fn verify_profile(profile: &ProfileConfig) -> Result<(), String> {
+        verify_profile_at(Path::new("/sys/devices/system/cpu"), profile)
+    }
+
+    pub fn validate_stock_profile(profile: &ProfileConfig) -> Result<(), String> {
+        for policy in policy_paths(Path::new("/sys/devices/system/cpu"))? {
+            let driver = read_value(&policy.join("scaling_driver"))?;
+            validate_stock_governor(&profile.cpu_governor, &driver)?;
+            if policy.join("energy_performance_preference").exists() && profile.cpu_epp.is_none() {
+                return Err("Stock Active needs an explicit performance or balance_performance EPP; an omitted EPP could retain Chill's power preference".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_stock_governor(governor: &str, driver: &str) -> Result<(), String> {
+    let dynamic_powersave =
+        governor == "powersave" && matches!(driver, "intel_pstate" | "amd-pstate-epp");
+    if matches!(governor, "powersave" | "conservative") && !dynamic_powersave {
+        return Err(format!(
+            "Active governor {governor} on {driver} is not a stock dynamic baseline; explicitly choose a supported dynamic governor or performance"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_profile_at(root: &Path, profile: &ProfileConfig) -> Result<(), String> {
+    for (path, expected) in plan_profile(root, profile)? {
+        if read_value(&path)? != expected {
+            return Err(format!("CPU profile readback failed at {}", path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn cpu_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
@@ -220,7 +255,7 @@ fn cpu_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-fn policy_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub(super) fn policy_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut policies = Vec::new();
     match fs::read_dir(root.join("cpufreq")) {
         Ok(entries) => {
@@ -377,6 +412,37 @@ mod tests {
     }
 
     #[test]
+    fn rollback_restores_distinct_policy_values_after_partial_write() {
+        let fixture = Fixture::new();
+        let mut profile = crate::config::Config::default().chill;
+        profile.gpu_power_limit_w = None;
+        profile.cpu_max_freq_mhz = Some(2800);
+        profile.cpu_epp = Some("power".into());
+        let cap = fixture.0.join("cpufreq/policy4/scaling_max_freq");
+        fs::write(&cap, "3900000").unwrap();
+        let plan = plan_profile(&fixture.0, &profile).unwrap();
+        let snapshot =
+            crate::hardware::snapshot::Snapshot::capture_at(&fixture.0, &[&profile], None).unwrap();
+        write_plan(&plan[..plan.len() - 1]).unwrap();
+        snapshot.restore(false).unwrap();
+        assert_eq!(read_value(&cap).unwrap(), "3900000");
+        assert_eq!(
+            read_value(&fixture.0.join("cpufreq/policy0/scaling_max_freq")).unwrap(),
+            "4500000"
+        );
+        for dir in policy_paths(&fixture.0).unwrap() {
+            assert_eq!(
+                read_value(&dir.join("scaling_governor")).unwrap(),
+                "performance"
+            );
+            assert_eq!(
+                read_value(&dir.join("energy_performance_preference")).unwrap(),
+                "performance"
+            );
+        }
+    }
+
+    #[test]
     fn sparse_policy_fixture_receives_all_requested_settings() {
         let fixture = Fixture::new();
         let mut profile = crate::config::Config::default().chill;
@@ -419,5 +485,39 @@ mod tests {
     fn write_errors_are_reported_instead_of_ignored() {
         let fixture = Fixture::new();
         assert!(write_plan(&[(fixture.0.clone(), "cannot write to a directory".into())]).is_err());
+    }
+
+    #[test]
+    fn calibration_readback_rejects_a_silently_unchanged_cpu_policy() {
+        let fixture = Fixture::new();
+        let profile = crate::config::Config::default().active;
+        assert!(verify_profile_at(&fixture.0, &profile).is_err());
+        write_plan(&plan_profile(&fixture.0, &profile).unwrap()).unwrap();
+        verify_profile_at(&fixture.0, &profile).unwrap();
+        fs::write(
+            fixture.0.join("cpufreq/policy4/scaling_max_freq"),
+            "2800000",
+        )
+        .unwrap();
+        assert!(verify_profile_at(&fixture.0, &profile).is_err());
+    }
+
+    #[test]
+    fn stock_active_distinguishes_classic_powersave_from_dynamic_pstate() {
+        for driver in ["acpi-cpufreq", "amd-pstate", "intel_cpufreq", "unknown"] {
+            for governor in ["powersave", "conservative"] {
+                assert!(
+                    validate_stock_governor(governor, driver).is_err(),
+                    "{driver}: {governor}"
+                );
+            }
+            for governor in ["schedutil", "ondemand", "performance"] {
+                assert!(validate_stock_governor(governor, driver).is_ok());
+            }
+        }
+        for driver in ["intel_pstate", "amd-pstate-epp"] {
+            assert!(validate_stock_governor("powersave", driver).is_ok());
+            assert!(validate_stock_governor("performance", driver).is_ok());
+        }
     }
 }

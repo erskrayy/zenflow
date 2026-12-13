@@ -316,6 +316,8 @@ fn render_hardware(f: &mut Frame, app: &App, area: Rect) {
             Paragraph::new(clocks_text).style(Style::default().fg(Color::DarkGray)),
             gpu_layout[4],
         );
+    } else if let Some(ref intel) = app.state.intel {
+        f.render_widget(Paragraph::new(intel.to_string()), gpu_inner);
     } else {
         f.render_widget(
             Paragraph::new(
@@ -426,7 +428,9 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
     let turbo_block = Block::default()
-        .title(if is_turbo {
+        .title(if !app.turbo_available {
+            " [3] TURBO LOCKED "
+        } else if is_turbo {
             " ▶ [3] 🚀 TURBO "
         } else {
             " [3] 🚀 TURBO "
@@ -440,15 +444,23 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
         .border_style(turbo_border_style);
     let turbo_inner = turbo_block.inner(mode_chunks[2]);
     f.render_widget(turbo_block, mode_chunks[2]);
-    let turbo_text = vec![
-        Line::from(Span::styled(
-            "• ИИ / Тяжелые игры",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(format!("• CPU: {}", app.config.turbo.cpu_governor)),
-        Line::from(format!("• GPU: {:?} W", app.config.turbo.gpu_power_limit_w)),
-        Line::from("• Hardware-dependent limits"),
-    ];
+    let turbo_text = if !app.turbo_available {
+        vec![
+            Line::from("Требуется калибровка"),
+            Line::from("calibrate --status"),
+            Line::from("Повтор: CLI calibrate"),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                "• ИИ / Тяжелые игры",
+                Style::default().fg(Color::White),
+            )),
+            Line::from(format!("• CPU: {}", app.config.turbo.cpu_governor)),
+            Line::from(format!("• GPU: {:?} W", app.config.turbo.gpu_power_limit_w)),
+            Line::from("• Hardware-dependent limits"),
+        ]
+    };
     f.render_widget(Paragraph::new(turbo_text), turbo_inner);
 
     // Auto Card [4]

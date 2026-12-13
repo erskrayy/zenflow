@@ -13,7 +13,8 @@ import tarfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSET = "zenflow-x86_64-unknown-linux-musl.tar.gz"
+ARCH = {"arm64": "aarch64", "amd64": "x86_64"}.get(os.uname().machine, os.uname().machine)
+ASSET = f"zenflow-{ARCH}-unknown-linux-musl.tar.gz"
 CONFIG = 'active_mode = "active"\nrefresh_interval_ms = 1000\n[chill]\ncpu_governor = "powersave"\n[active]\ncpu_governor = "powersave"\n[turbo]\ncpu_governor = "performance"\n'
 
 
@@ -36,12 +37,17 @@ class InstallerTests(TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def package(self, version="v0.1.0"):
+    def package(self, version="v0.1.0", arch=ARCH, probe=None):
         self.assertTrue((ROOT / "scripts/package-release.py").is_file(), "release packager is missing")
         binary = self.base / "zenflow"
         binary.write_text("#!/bin/sh\nif [ \"$1\" = generate-config ]; then\ncat <<'CONFIG'\n" + CONFIG + "CONFIG\nelse echo 'zenflow 0.1.0'; fi\n")
         binary.chmod(0o755)
-        result = subprocess.run(["python3", "-I", "-B", str(ROOT / "scripts/package-release.py"), "--binary", str(binary), "--output", str(self.release), "--version", version, "--allow-test-fixture"], capture_output=True, text=True)
+        if probe is not None:
+            binary.write_text('#!/bin/sh\n[ "$1" = generate-config ] || exit 42\n' + probe + '\n')
+        args = ["python3", "-I", "-B", str(ROOT / "scripts/package-release.py"), "--binary", str(binary), "--output", str(self.release), "--version", version, "--allow-test-fixture"]
+        if arch != ARCH:
+            args.extend(["--arch", arch])
+        result = subprocess.run(args, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_release_packager_rejects_non_elf_binaries_by_default(self):
@@ -115,10 +121,60 @@ class InstallerTests(TestCase):
         self.assertFalse(self.dest.exists())
         self.assertFalse((self.base / "escape").exists())
 
+    def test_other_architecture_selects_its_own_package(self):
+        other = "aarch64" if ARCH == "x86_64" else "x86_64"
+        self.package(arch=other)
+        tools = self.base / "tools"
+        tools.mkdir()
+        (tools / "uname").write_text(f'#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) echo {other} ;; esac\n')
+        (tools / "uname").chmod(0o755)
+        result = self.run_installer(env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.dest / "zenflow").is_file())
+
+    def install_local(self, *extra):
+        return subprocess.run(["/bin/bash", str(ROOT / "install.sh"), "--offline", str(self.release),
+                               "--version", "v0.1.0", *extra], env=dict(os.environ, HOME=str(self.base)),
+                              capture_output=True, text=True, timeout=10)
+
+    def test_no_cpufreq_automatically_installs_unprivileged_monitor(self):
+        self.package(probe='echo "No CPU frequency scaling policies found" >&2; exit 3')
+        result = self.install_local()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No CPU frequency", result.stderr)
+        self.assertTrue(os.access(self.base / ".local/bin/zenflow", os.X_OK))
+        self.assertFalse((self.base / ".config/zenflow").exists())
+
+    def test_explicit_monitor_preserves_existing_launcher_and_skips_probe(self):
+        self.package(probe='exit 42')
+        launcher = self.base / '.local/bin/zenflow'
+        launcher.parent.mkdir(parents=True)
+        launcher.symlink_to('/usr/local/bin/zenflow')
+        for _ in range(2):
+            result = self.install_local('--monitor')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.readlink(launcher), '/usr/local/bin/zenflow')
+            self.assertTrue(os.access(self.base / '.local/share/zenflow/monitor/zenflow', os.X_OK))
+
+    def test_failed_probe_does_not_install_a_broken_executable(self):
+        self.package(probe='exit 42')
+        result = self.install_local()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('probe', result.stderr.lower())
+        self.assertFalse((self.base / '.local').exists())
+
+    def test_local_monitor_checks_archive_before_installation(self):
+        self.package()
+        (self.release / ASSET).write_bytes(b'corrupt')
+        result = self.install_local('--monitor')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('checksum', result.stderr.lower())
+        self.assertFalse((self.base / '.local').exists())
+
     def test_architecture_rejected_before_network(self):
         tools = self.base / "tools"
         tools.mkdir()
-        (tools / "uname").write_text('#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) echo aarch64 ;; esac\n')
+        (tools / "uname").write_text('#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) echo i686 ;; esac\n')
         (tools / "uname").chmod(0o755)
         env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"])
         result = self.run_installer(env=env)

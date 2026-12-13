@@ -90,6 +90,18 @@ impl AmdGpu {
         Ok(Some(range))
     }
 
+    pub fn default_power_limit(&self) -> Result<Option<f32>, String> {
+        let path = self.hwmon.join("power1_cap_default");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let watts = Self::value(&path)? / 1_000_000.0;
+        if watts <= 0.0 {
+            return Err("Invalid AMD default power cap".into());
+        }
+        Ok(Some(watts))
+    }
+
     pub fn preflight(&self, profile: &ProfileConfig) -> Result<(), String> {
         if profile.gpu_core_offset_mhz.is_some()
             || profile.gpu_lock_max_clock_mhz.is_some()
@@ -247,6 +259,17 @@ mod tests {
             fs::read_to_string(gpu.hwmon.join("power1_cap")).unwrap(),
             "175000000"
         );
+    }
+
+    #[test]
+    fn default_power_comes_from_the_vendor_default_sensor() {
+        let f = Fixture::new();
+        let gpu = f.gpu();
+        assert_eq!(gpu.default_power_limit().unwrap(), None);
+        fs::write(gpu.hwmon.join("power1_cap_default"), "175000000").unwrap();
+        assert_eq!(gpu.default_power_limit().unwrap(), Some(175.0));
+        fs::write(gpu.hwmon.join("power1_cap_default"), "NaN").unwrap();
+        assert!(gpu.default_power_limit().is_err());
     }
 
     #[test]

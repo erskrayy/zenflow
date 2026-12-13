@@ -13,6 +13,7 @@ import tomllib
 import threading
 
 WRAPPER = '/usr/local/bin/zenflow'
+STATUS_BINARY = '/usr/local/libexec/zenflow'
 CONFIG = Path('/etc/zenflow/config.toml')
 CACHE = Path.home() / '.cache/zenflow-shell'
 TERMINAL = '/usr/bin/kitty'
@@ -168,6 +169,27 @@ def action_state():
         return {}
 
 
+def turbo_status():
+    unavailable = {'turbo_available': False,
+                   'turbo_reason': 'Допуск Turbo не подтверждён: обнови Zenflow и повтори калибровку'}
+    try:
+        result = subprocess.run([STATUS_BINARY, 'calibrate', '--status', '--json'], capture_output=True,
+                                text=True, timeout=3)
+        if result.returncode or len(result.stdout) > 32768:
+            return unavailable
+        status = json.loads(result.stdout)
+        if (not isinstance(status, dict)
+                or type(status.get('turbo_available')) is not bool
+                or not isinstance(status.get('turbo_reason'), str)):
+            return unavailable
+        reason = status['turbo_reason'].strip()
+        if not reason or len(reason) > 600 or any(ord(char) < 32 or ord(char) == 127 for char in reason):
+            return unavailable
+        return {'turbo_available': status['turbo_available'], 'turbo_reason': reason}
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return unavailable
+
+
 def state():
     data = {'available': Path(WRAPPER).is_file() and CONFIG.is_file(), 'configured_mode': '',
             'observed_mode': '', 'auto_running': False, 'cpu_temp_c': None,
@@ -190,6 +212,7 @@ def state():
                 data['observed_mode'] = observed_mode(config, policies, gpu)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             data['error'] = str(error)
+    data.update(turbo_status())
     action = action_state()
     data['busy'] = bool(action.get('busy'))
     data['error'] = action.get('error') or data['error']
@@ -238,6 +261,10 @@ def observe_panel(process, action):
 def apply_profile(mode):
     if mode not in MODES:
         return {'ok': False, 'error': 'Неизвестный режим Zenflow'}
+    if mode == 'turbo':
+        eligibility = turbo_status()
+        if not eligibility['turbo_available']:
+            return {'ok': False, 'error': eligibility['turbo_reason']}
     CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (CACHE / 'apply.lock').open('a') as lock:
         try:

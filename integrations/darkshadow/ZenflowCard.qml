@@ -11,6 +11,7 @@ Rectangle {
     property var telemetry: ({})
     readonly property bool available: telemetry.available === true
     readonly property bool busy: telemetry.busy === true
+    readonly property bool turboAvailable: telemetry.turbo_available === true
     signal actionRequested()
     visible: available
     height: body.implicitHeight + 28
@@ -96,16 +97,17 @@ Rectangle {
                         { key: "auto", name: "Auto ↗", icon: "auto_awesome", glyph: "󰁨" }]
                 delegate: Rectangle {
                     required property var modelData
+                    readonly property bool selectable: modelData.key !== "turbo" || zen.turboAvailable
                     readonly property bool selected: zen.telemetry.configured_mode === modelData.key
                     width: (body.width - 18) / 4; height: 40
                     radius: Look.sq ? 0 : (modeMouse.pressed ? 12 : 20)
                     color: selected ? zen.tones.primary : (modeMouse.containsMouse ? zen.tones.cardHi : zen.tones.surface)
-                    opacity: zen.busy ? 0.55 : 1
+                    opacity: zen.busy || !selectable ? 0.55 : 1
                     Behavior on color { ColorAnimation { duration: 160 } }
                     Behavior on radius { NumberAnimation { duration: 160 } }
                     Text { anchors.centerIn: parent; text: modelData.name; color: parent.selected ? zen.tones.inkPrimary : zen.tones.fg
                         font.family: Fonts.main; font.pixelSize: 12; font.weight: Font.Medium }
-                    MouseArea { id: modeMouse; anchors.fill: parent; hoverEnabled: true; enabled: !zen.busy; cursorShape: Qt.PointingHandCursor
+                    MouseArea { id: modeMouse; anchors.fill: parent; hoverEnabled: true; enabled: !zen.busy && parent.selectable; cursorShape: Qt.PointingHandCursor
                         onClicked: { Sfx.play("click"); zen.launch("apply", modelData.key) } }
                 }
             }
@@ -119,6 +121,12 @@ Rectangle {
                     : (zen.telemetry.observed_mode ? "Фактически " + zen.label(zen.telemetry.observed_mode) + " · выбран " + zen.label(zen.telemetry.configured_mode) : "Настройки отличаются от выбранного профиля")))
             color: zen.tones.dim; font.family: Fonts.main; font.pixelSize: 11; elide: Text.ElideRight
             MouseArea { anchors.fill: parent; enabled: !zen.busy; cursorShape: Qt.PointingHandCursor; onClicked: zen.launch("panel", "") }
+        }
+        Text {
+            width: parent.width; visible: !zen.turboAvailable
+            text: "Turbo недоступен · " + (zen.telemetry.turbo_reason || "Допуск не подтверждён") + " · Повтори калибровку"
+            color: zen.tones.dim; font.family: Fonts.main; font.pixelSize: 11
+            wrapMode: Text.Wrap
         }
         Text {
             width: parent.width; visible: text !== ""

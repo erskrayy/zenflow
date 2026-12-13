@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod auto;
+pub mod calibration;
 pub mod config;
 pub mod hardware;
 pub mod notification;
@@ -10,7 +11,7 @@ pub mod waybar;
 
 use ai::AiFeedback;
 use auto::{AutoDecision, AutoEngine};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use colored::*;
 use config::{ApplicationLock, Config, Mode};
 use hardware::{ApplyReport, HardwareController};
@@ -38,9 +39,9 @@ struct Cli {
 enum Commands {
     /// Apply the lower-limit Chill profile (requires root)
     Chill,
-    /// Apply the balanced Active profile (requires root)
+    /// Apply the stock Active profile (requires root)
     Active,
-    /// Apply the higher-limit Turbo profile (requires root)
+    /// Apply measured Turbo (requires root and successful calibration)
     Turbo,
     /// Select Auto and apply one recommendation (requires root)
     Auto,
@@ -70,7 +71,13 @@ enum Commands {
     /// Print Hyprland/Waybar integration examples
     Hyprland,
     /// Read sensors and show the configured selection
-    Status,
+    Status {
+        /// Read-only system Turbo eligibility JSON (no sensors, configuration writes or AI)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare stock Active and Turbo using a built-in or custom unprivileged benchmark
+    Calibrate(CalibrateArgs),
     /// Open the terminal dashboard (unprivileged sessions monitor only)
     Tui,
     /// Select Auto and keep one authorized tuning panel open
@@ -79,6 +86,50 @@ enum Commands {
     Setup,
     /// Print hardware-adapted profile TOML without writing files or applying settings
     GenerateConfig,
+}
+
+#[derive(Args, Debug)]
+struct CalibrateArgs {
+    /// Show protected system eligibility; never run a workload or require a GPU/NIM
+    #[arg(long, conflicts_with_all = ["as_user", "ai", "command", "builtin"])]
+    status: bool,
+    /// Machine-readable status (requires --status)
+    #[arg(long, requires = "status")]
+    json: bool,
+    /// Explicit non-root UID for benchmark execution (required unless --status)
+    #[arg(long, required_unless_present = "status")]
+    as_user: Option<u32>,
+    /// Maximum duration per invocation, 10..300 seconds; early exits under 10s fail
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(10..=300))]
+    timeout_secs: u64,
+    /// Baseline/candidate pairs, 3..5; each must show gain above measured noise
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(3..=5))]
+    repeats: u64,
+    /// Request optional AI interpretation after hardware restoration
+    #[arg(long)]
+    ai: bool,
+    /// Use the included CPU/NVIDIA CUDA workload (no separate benchmark command)
+    #[arg(long, conflicts_with = "command")]
+    builtin: bool,
+    /// Absolute benchmark path and arguments after --; stdout: {"score":123,"unit":"items/s"}
+    #[arg(last = true, required_unless_present_any = ["status", "builtin"], num_args = 1..)]
+    command: Vec<std::ffi::OsString>,
+}
+
+fn output_eligibility(json: bool) -> Result<(), String> {
+    let status = calibration::status();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&status).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Turbo available: {}. {}",
+            status.turbo_available, status.turbo_reason
+        );
+    }
+    Ok(())
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -114,8 +165,39 @@ impl From<CliMode> for Mode {
     }
 }
 
+fn generate_config(root: &Path) -> ExitCode {
+    let gpu = hardware::gpu::GpuManager::new();
+    let limits = gpu.power_limits().unwrap_or_else(|error| {
+        eprintln!("GPU power limits unavailable; generating CPU-only profiles: {error}");
+        None
+    });
+    let stock = limits.and_then(|_| gpu.default_power_limit().ok().flatten());
+    let config = match Config::detect_profiles(root, limits, stock) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("Zenflow: monitor only: {error}");
+            // The installer distinguishes unavailable controls from a broken binary.
+            return ExitCode::from(3);
+        }
+    };
+    match toml::to_string_pretty(&config) {
+        Ok(toml) => {
+            println!("{toml}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Zenflow: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    if matches!(cli.command, Some(Commands::GenerateConfig)) {
+        return generate_config(Path::new("/sys/devices/system/cpu"));
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Zenflow: {error}");
@@ -124,8 +206,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<(), String> {
     let _regulator = if Privilege::is_root()
         && (matches!(
             &cli.command,
@@ -139,26 +220,27 @@ fn run() -> Result<(), String> {
     };
     // These branches neither load nor create hardware configuration.
     match &cli.command {
-        Some(Commands::GenerateConfig) => {
-            let limits = hardware::gpu::GpuManager::new()
-                .power_limits()
-                .unwrap_or_else(|error| {
-                    eprintln!(
-                        "GPU power limits unavailable; generating CPU-only profiles: {error}"
-                    );
-                    None
-                });
-            let generated = Config::for_hardware(Path::new("/sys/devices/system/cpu"), limits)?;
+        Some(Commands::Setup) => {
+            println!("{}", Privilege::installation_guidance());
             println!(
-                "{}",
-                toml::to_string_pretty(&generated).map_err(|e| e.to_string())?
+                "Turbo is unavailable until measured. Optional later: zenflow calibrate --status; see README for an explicitly authorized benchmark. Installation never runs calibration."
             );
             return Ok(());
         }
-        Some(Commands::Setup) => {
-            println!("{}", Privilege::installation_guidance());
-            return Ok(());
+        Some(Commands::Calibrate(args)) => {
+            if args.status {
+                return output_eligibility(args.json);
+            }
+            return calibration::run(
+                &Config::config_path(),
+                args.as_user.ok_or("--as-user UID required")?,
+                args.command.clone(),
+                args.repeats as usize,
+                args.timeout_secs,
+                args.ai,
+            );
         }
+        Some(Commands::Status { json: true }) => return output_eligibility(true),
         Some(Commands::Hyprland) => {
             print_hyprland_config();
             return Ok(());
@@ -202,6 +284,13 @@ fn run() -> Result<(), String> {
             if Privilege::is_root() {
                 return Err("Monitor preferences must be selected as an ordinary user; use set for privileged application".into());
             }
+            // Monitor selection reflects the protected installation, not its user config.
+            if matches!(mode, CliMode::Turbo) {
+                let eligibility = calibration::status();
+                if !eligibility.turbo_available {
+                    return Err(eligibility.turbo_reason);
+                }
+            }
             let _lock = ApplicationLock::acquire(&config_path).map_err(|e| e.to_string())?;
             config = Config::load_from(&config_path)?;
             config.active_mode = mode.into();
@@ -216,11 +305,13 @@ fn run() -> Result<(), String> {
             Commands::Service { .. }
             | Commands::Setup
             | Commands::Hyprland
-            | Commands::GenerateConfig,
+            | Commands::GenerateConfig
+            | Commands::Calibrate(_),
         ) => unreachable!(),
         Some(Commands::Waybar { watch: false }) => waybar::output_waybar_json(&config),
         Some(Commands::Waybar { watch: true }) => unreachable!(),
-        Some(Commands::Status) => print_status(&config),
+        Some(Commands::Status { json: false }) => print_status(&config)?,
+        Some(Commands::Status { json: true }) => unreachable!(),
         Some(Commands::Tui) => {
             tui::run_tui(config, config_path).map_err(|e| e.to_string())?;
         }
@@ -237,7 +328,7 @@ fn run() -> Result<(), String> {
             if std::io::stdout().is_terminal() {
                 tui::run_tui(config, config_path).map_err(|e| e.to_string())?;
             } else {
-                print_status(&config);
+                print_status(&config)?;
             }
         }
     }
@@ -261,6 +352,7 @@ fn apply_mode(mode: Mode, config: &mut Config, config_path: &Path) -> Result<(),
     let _lock = ApplicationLock::acquire(config_path)
         .map_err(|e| format!("Cannot lock application: {e}"))?;
     *config = Config::load_from(config_path)?;
+    config.require_mode(mode)?;
     let target = if mode == Mode::Auto {
         let controller = HardwareController::new();
         let state = controller.read_state();
@@ -268,6 +360,7 @@ fn apply_mode(mode: Mode, config: &mut Config, config_path: &Path) -> Result<(),
             return Err(format!("Auto paused: GPU telemetry unavailable ({error})"));
         }
         let mut auto_engine = AutoEngine::new(Mode::Chill);
+        auto_engine.set_turbo_available(config.turbo_available());
         auto_engine.warm_up();
         let decision = auto_engine.evaluate(&state, &config.auto);
         println!(
@@ -311,6 +404,7 @@ fn apply_concrete_mode(mode: Mode, config: &Config) -> Result<(), String> {
         return Err("Hardware application requires root; automatic elevation is disabled".into());
     }
     config.validate()?;
+    config.require_mode(mode)?;
     if !mode.is_concrete() {
         return Err("A concrete profile is required".into());
     }
@@ -377,6 +471,7 @@ fn run_daemon(config: &mut Config, config_path: &Path) -> Result<(), String> {
                 auto_engine = AutoEngine::new(Mode::Active);
                 retry_after = std::time::Instant::now();
             }
+            auto_engine.set_turbo_available(config.turbo_available());
             let state = controller.read_state();
             let mut decision: AutoDecision = if Privilege::is_root() {
                 auto_engine.evaluate(&state, &config.auto)
@@ -397,9 +492,7 @@ fn run_daemon(config: &mut Config, config_path: &Path) -> Result<(), String> {
                 match apply_concrete_mode(decision.target_mode, config) {
                     Ok(()) => auto_engine.mark_applied(decision.target_mode),
                     Err(e) => {
-                        eprintln!(
-                            "Profile application failed; settings may be partially changed: {e}"
-                        );
+                        eprintln!("Profile application failed: {e}");
                         retry_after = std::time::Instant::now() + Duration::from_secs(30);
                     }
                 }
@@ -473,17 +566,29 @@ fn print_apply_report(mode: &Mode, report: &ApplyReport) {
     println!();
 }
 
-fn print_status(config: &Config) {
+fn print_status(config: &Config) -> Result<(), String> {
+    match write_status(config, std::io::stdout().lock()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|e| format!("Cannot print status: {e}")),
+    }
+}
+
+fn write_status(config: &Config, mut output: impl std::io::Write) -> std::io::Result<()> {
+    macro_rules! line {
+        ($($args:tt)*) => { writeln!(output, $($args)*)? };
+    }
     let controller = HardwareController::new();
     let state = controller.read_state();
 
-    println!("{}", "\n⚡ ZENFLOW — Статус системы".cyan().bold());
+    line!("{}", "\n⚡ ZENFLOW — Статус системы".cyan().bold());
+    let eligibility = calibration::status_for(config, Privilege::is_root());
 
     if config.active_mode == Mode::Auto {
         let mut auto_engine = AutoEngine::new(Mode::Chill);
+        auto_engine.set_turbo_available(eligibility.turbo_available);
         auto_engine.warm_up();
         let decision = auto_engine.evaluate(&state, &config.auto);
-        println!(
+        line!(
             "Настроен: {} {} ➔ Рекомендация (не подтверждение применения): {} {} ({})\n",
             Mode::Auto.icon(),
             "Auto (Умный)".cyan().bold(),
@@ -492,7 +597,7 @@ fn print_status(config: &Config) {
             decision.reason.italic()
         );
     } else {
-        println!(
+        line!(
             "Настроенный режим (не подтверждение применения): {} {} ({})\n",
             config.active_mode.icon(),
             config.active_mode.to_string().bold(),
@@ -500,49 +605,57 @@ fn print_status(config: &Config) {
         );
     }
 
+    if !eligibility.turbo_available && matches!(config.active_mode, Mode::Auto | Mode::Turbo) {
+        line!("🔒 {}\n", eligibility.turbo_reason.yellow());
+    }
+
     // CPU
-    println!("{}", "💻 Процессор (CPU):".bold());
-    println!("  Модель:       {}", state.cpu.model);
-    println!(
+    line!("{}", "💻 Процессор (CPU):".bold());
+    line!("  Модель:       {}", state.cpu.model);
+    line!(
         "  Governor:     {} (драйвер: {})",
         state.cpu.current_governor.yellow().bold(),
         state.cpu.scaling_driver
     );
-    println!("  Ср. частота:  {:.0} MHz", state.cpu.avg_freq_mhz);
+    line!("  Ср. частота:  {:.0} MHz", state.cpu.avg_freq_mhz);
     if let Some(temp) = state.cpu.temperature_c {
-        println!("  Температура:  {:.1}°C", temp);
+        line!("  Температура:  {:.1}°C", temp);
     }
 
     // GPU
-    println!("{}", "\n🎮 Видеокарта:".bold());
+    line!("{}", "\n🎮 Видеокарта:".bold());
     if let Some(gpu) = state.gpu {
-        println!("  Модель:       {}", gpu.name);
-        println!(
+        line!("  Модель:       {}", gpu.name);
+        line!(
             "  Питание:      {:.1}W / Лимит: {:.0}W (Мин: {:.0}W, Макс: {:.0}W)",
-            gpu.power_draw_w, gpu.power_limit_w, gpu.power_min_limit_w, gpu.power_max_limit_w
+            gpu.power_draw_w,
+            gpu.power_limit_w,
+            gpu.power_min_limit_w,
+            gpu.power_max_limit_w
         );
-        println!(
+        line!(
             "  Температура:  {:.1}°C (Вентилятор: {})",
             gpu.temperature_c,
             gpu.fan_speed_percent
                 .map(|v| format!("{v}%"))
                 .unwrap_or_else(|| "unknown".into())
         );
-        println!(
+        line!(
             "  Загрузка GPU: {}% (Видеопамять: {}% - {:.2}G/{:.2}G)",
             gpu.util_gpu_percent,
             gpu.util_mem_percent,
             gpu.memory_used_mb as f32 / 1024.0,
             gpu.memory_total_mb as f32 / 1024.0
         );
-        println!(
+        line!(
             "  Частоты:      Чип {} MHz, Память {} MHz",
-            gpu.clock_graphics_mhz, gpu.clock_memory_mhz
+            gpu.clock_graphics_mhz,
+            gpu.clock_memory_mhz
         );
         if let Some(offset) = gpu.core_offset_mhz {
-            println!("  Core offset:  {offset:+} MHz");
+            line!("  Core offset:  {offset:+} MHz");
         }
-        println!(
+        line!(
             "  Persistence:  {}",
             match gpu.persistence_mode {
                 Some(true) => "Включен (ON)".green(),
@@ -550,28 +663,30 @@ fn print_status(config: &Config) {
                 None => "Не поддерживается".normal(),
             }
         );
+    } else if let Some(intel) = state.intel {
+        line!("  {intel}");
     } else if let Some(error) = state.gpu_error {
-        println!("  GPU telemetry unavailable: {error}");
+        line!("  GPU telemetry unavailable: {error}");
     } else {
-        println!("  Supported GPU telemetry unavailable");
+        line!("  Supported GPU telemetry unavailable");
     }
 
     // Memory
     let mem = state.memory;
-    println!("{}", "\n💾 Оперативная память:".bold());
-    println!(
+    line!("{}", "\n💾 Оперативная память:".bold());
+    line!(
         "  RAM:  {:.2} GB / {:.2} GB ({:.0}% занято, доступно: {:.2} GB)",
         mem.used_mb as f32 / 1024.0,
         mem.total_mb as f32 / 1024.0,
         (mem.used_mb as f32 / mem.total_mb.max(1) as f32) * 100.0,
         mem.available_mb as f32 / 1024.0
     );
-    println!(
+    line!(
         "  SWAP: {:.2} GB / {:.2} GB",
         mem.swap_used_mb as f32 / 1024.0,
         mem.swap_total_mb as f32 / 1024.0
     );
-    println!();
+    writeln!(output)
 }
 
 fn print_hyprland_config() {
@@ -627,6 +742,15 @@ fn print_hyprland_config() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_without_frequency_policies_signals_monitor_only() {
+        let dir = std::env::temp_dir().join(format!("zenflow-empty-cpu-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let status = generate_config(&dir);
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(status, ExitCode::from(3));
+    }
 
     #[test]
     fn failed_application_never_persists_or_changes_selection() {

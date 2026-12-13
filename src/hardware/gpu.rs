@@ -1,9 +1,86 @@
 use crate::config::ProfileConfig;
 use crate::privilege::Privilege;
 use std::fs;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct UtilityProcess(Child);
+
+impl Drop for UtilityProcess {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.0.wait();
+    }
+}
+
+fn bounded_output(command: &mut Command, timeout: Duration) -> Result<Output, String> {
+    let mut process = UtilityProcess(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("Cannot execute NVIDIA utility: {e}"))?,
+    );
+    let mut stdout = process.0.stdout.take().ok_or("Missing utility stdout")?;
+    let mut stderr = process.0.stderr.take().ok_or("Missing utility stderr")?;
+    for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err("Cannot bound NVIDIA utility reads".into());
+        }
+    }
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut total = 0;
+    let mut drain = |reader: &mut dyn Read, bytes: &mut Vec<u8>| -> Result<(), String> {
+        let mut buffer = [0; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    total += n;
+                    if total > 65_536 {
+                        return Err("NVIDIA utility output exceeded 64 KiB".into());
+                    }
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("NVIDIA utility output failed: {e}")),
+            }
+        }
+    };
+    let start = Instant::now();
+    loop {
+        if start.elapsed() >= timeout {
+            return Err("NVIDIA utility timed out".into());
+        }
+        drain(&mut stdout, &mut out)?;
+        drain(&mut stderr, &mut err)?;
+        if let Some(status) = process.0.try_wait().map_err(|e| e.to_string())? {
+            // Terminate any descendants before the final nonblocking pipe drain.
+            unsafe {
+                libc::kill(-(process.0.id() as i32), libc::SIGKILL);
+            }
+            drain(&mut stdout, &mut out)?;
+            drain(&mut stderr, &mut err)?;
+            return Ok(Output {
+                status,
+                stdout: out,
+                stderr: err,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
@@ -86,13 +163,13 @@ impl GpuManager {
         if Privilege::is_root() {
             trusted_executable(executable)?;
         }
-        let output = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")
-            .args(args)
-            .output()
-            .map_err(|e| format!("Cannot execute NVIDIA utility: {e}"))?;
+            .args(args);
+        let output = bounded_output(&mut command, Duration::from_secs(2))?;
         if !output.status.success() {
             return Err(format!("NVIDIA command failed with {}", output.status));
         }
@@ -180,6 +257,26 @@ impl GpuManager {
         parse_power_limits(text)
     }
 
+    /// Vendor default, never the allowed maximum or the currently installed cap.
+    pub fn default_power_limit(&self) -> Result<Option<f32>, String> {
+        self.check_resolution()?;
+        if let Some(amd) = &self.amd {
+            return amd.default_power_limit();
+        }
+        if !self.is_available() {
+            return Ok(None);
+        }
+        let output = self.command(&[
+            "--id=0",
+            "--query-gpu=power.default_limit",
+            "--format=csv,noheader,nounits",
+        ])?;
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|_| "Invalid default power encoding")?
+            .trim();
+        parse_default_power(text)
+    }
+
     fn check_resolution(&self) -> Result<(), String> {
         if let Some(error) = &self.discovery_error {
             return Err(error.clone());
@@ -256,6 +353,17 @@ fn number(text: &str) -> Result<f32, String> {
         return Err("Invalid NVIDIA numeric reading".into());
     }
     Ok(value)
+}
+
+fn parse_default_power(text: &str) -> Result<Option<f32>, String> {
+    if matches!(text, "N/A" | "[N/A]" | "[Not Supported]") {
+        return Ok(None);
+    }
+    let value = number(text)?;
+    if value <= 0.0 {
+        return Err("Invalid vendor default GPU power".into());
+    }
+    Ok(Some(value))
 }
 
 fn parse_power_limits(text: &str) -> Result<Option<(f32, f32)>, String> {
@@ -426,6 +534,33 @@ mod tests {
         assert!(parse_power_limits("NaN, 200").is_err());
         assert!(parse_power_limits("200, 100").is_err());
         assert!(parse_power_limits("100, 200\n100, 200").is_err());
+    }
+
+    #[test]
+    fn vendor_default_power_is_explicit_and_never_substituted_by_range_maximum() {
+        assert_eq!(parse_default_power("145").unwrap(), Some(145.0));
+        assert_eq!(parse_default_power("N/A").unwrap(), None);
+        for bad in ["0", "NaN", "145, 160", "145\n160"] {
+            assert!(parse_default_power(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn utility_timeout_and_output_limit_are_enforced() {
+        let mut sleeper = Command::new("/bin/sleep");
+        sleeper.arg("30");
+        assert!(
+            bounded_output(&mut sleeper, std::time::Duration::from_millis(100))
+                .unwrap_err()
+                .contains("timed out")
+        );
+        let mut verbose = Command::new("/usr/bin/head");
+        verbose.args(["-c", "65537", "/dev/zero"]);
+        assert!(
+            bounded_output(&mut verbose, std::time::Duration::from_secs(2))
+                .unwrap_err()
+                .contains("64 KiB")
+        );
     }
 
     #[test]

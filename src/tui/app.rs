@@ -18,6 +18,8 @@ pub struct App {
     pub auto_engine: AutoEngine,
     pub auto_effective_mode: Mode,
     pub auto_reason: String,
+    pub turbo_available: bool,
+    pub turbo_reason: String,
     retry_after: Instant,
 }
 
@@ -27,7 +29,9 @@ impl App {
         let state = controller.read_state();
         let is_root = Privilege::is_root();
         let initial_mode = config.active_mode;
-        let auto_engine = AutoEngine::new(initial_mode);
+        let mut auto_engine = AutoEngine::new(initial_mode);
+        let eligibility = crate::calibration::status_for(&config, is_root);
+        auto_engine.set_turbo_available(eligibility.turbo_available);
 
         Self {
             config,
@@ -40,6 +44,8 @@ impl App {
             log_time: Some(Instant::now()),
             should_quit: false,
             auto_engine,
+            turbo_available: eligibility.turbo_available,
+            turbo_reason: eligibility.turbo_reason,
             auto_effective_mode: if initial_mode.is_concrete() {
                 initial_mode
             } else {
@@ -76,6 +82,7 @@ impl App {
                 return;
             }
         }
+        self.refresh_eligibility();
         if self.config.active_mode == Mode::Auto {
             self.tick_auto();
         }
@@ -102,6 +109,11 @@ impl App {
     }
 
     pub fn switch_mode(&mut self, mode: Mode) {
+        self.refresh_eligibility();
+        if mode == Mode::Turbo && !self.turbo_available {
+            self.set_log(self.turbo_reason.clone());
+            return;
+        }
         if !self.is_root {
             let result = (|| -> Result<(), String> {
                 let _lock =
@@ -113,6 +125,7 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 self.config = config;
                 self.auto_engine = AutoEngine::new(mode);
+                self.auto_engine.set_turbo_available(self.turbo_available);
                 self.auto_effective_mode = mode;
                 self.auto_reason = "Ожидание замера нагрузки".into();
                 Ok(())
@@ -137,12 +150,18 @@ impl App {
                 return;
             }
         }
+        self.refresh_eligibility();
+        if let Err(error) = self.config.require_mode(mode) {
+            self.set_log(error);
+            return;
+        }
         let target = if mode == Mode::Auto {
             if let Some(error) = &self.state.gpu_error {
                 self.set_log(format!("Auto paused: GPU telemetry unavailable ({error})"));
                 return;
             }
             self.auto_engine = AutoEngine::new(Mode::Active);
+            self.auto_engine.set_turbo_available(self.turbo_available);
             self.auto_engine.warm_up();
             self.auto_engine
                 .evaluate(&self.state, &self.config.auto)
@@ -177,11 +196,12 @@ impl App {
             return Err("Monitor only: automatic privilege escalation is disabled".into());
         }
         self.config.validate()?;
+        self.config.require_mode(mode)?;
         let report: ApplyReport = HardwareController::apply_profile(self.config.get_profile(mode));
         self.state = self.controller.read_state();
         report
             .into_result()
-            .map_err(|e| format!("Profile failed; settings may be partially changed: {e}"))?;
+            .map_err(|e| format!("Profile failed: {e}"))?;
         let prefix = if is_auto { "AUTO: " } else { "" };
         self.set_log(format!("{prefix}Applied {mode}. {reason}"));
         Ok(())
@@ -190,5 +210,12 @@ impl App {
     pub fn set_log(&mut self, msg: String) {
         self.log_message = msg;
         self.log_time = Some(Instant::now());
+    }
+
+    fn refresh_eligibility(&mut self) {
+        let status = crate::calibration::status_for(&self.config, self.is_root);
+        self.turbo_available = status.turbo_available;
+        self.turbo_reason = status.turbo_reason;
+        self.auto_engine.set_turbo_available(self.turbo_available);
     }
 }

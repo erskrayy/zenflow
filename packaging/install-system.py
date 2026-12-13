@@ -99,6 +99,7 @@ def install(payload, root):
         config.chmod(0o644)
     print(f'Installed Zenflow under {root}; existing configuration preserved. No hardware settings applied.')
     print('Use zenflow status; zenflow chill|active|turbo|auto; zenflow tui. Continuous Auto requires an open tuning panel.')
+    print('Turbo requires optional explicit calibration later. Check zenflow calibrate --status --json; see README for a benchmark run as a non-root UID. Installation never runs a benchmark or requires AI credentials.')
 
 
 def main():
