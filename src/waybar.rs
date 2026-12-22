@@ -77,6 +77,8 @@ fn frame(
     engine: &mut AutoEngine,
     path: &Path,
 ) -> serde_json::Value {
+    let eligibility = crate::calibration::status_for(config, Privilege::is_root());
+    engine.set_turbo_available(eligibility.turbo_available);
     let decision = engine.recommend(state, &config.auto);
     let recommendation = if config.active_mode == Mode::Auto
         && engine.cpu_usage().is_some()
@@ -86,7 +88,14 @@ fn frame(
     } else {
         None
     };
-    status_json(config, state, recommendation, engine.cpu_usage(), path)
+    status_json(
+        config,
+        state,
+        recommendation,
+        engine.cpu_usage(),
+        path,
+        &eligibility,
+    )
 }
 
 fn status_json(
@@ -95,6 +104,7 @@ fn status_json(
     recommendation: Option<(Mode, String)>,
     cpu_usage: Option<f32>,
     source: &Path,
+    eligibility: &crate::calibration::Status,
 ) -> serde_json::Value {
     let mode = config.active_mode;
     let class_name = match mode {
@@ -103,8 +113,13 @@ fn status_json(
         Mode::Turbo => "turbo",
         Mode::Auto => "auto",
     };
-    let mut classes = vec![class_name.to_string()];
+    let locked = mode == Mode::Turbo && !eligibility.turbo_available;
+    let indicator = if locked { "turbo-locked" } else { class_name };
+    let mut classes = vec![indicator.to_string()];
     let mut label = mode.to_string();
+    if locked {
+        label.push_str(" 🔒");
+    }
     if let Some((target, _)) = &recommendation {
         label = format!("Auto→{target}");
         classes.push(format!(
@@ -136,7 +151,9 @@ fn status_json(
     let reason = recommendation
         .map(|(mode, reason)| format!("recommendation: {mode} ({reason}); not confirmed applied"))
         .unwrap_or_else(|| {
-            if mode == Mode::Auto {
+            if locked {
+                eligibility.turbo_reason.clone()
+            } else if mode == Mode::Auto {
                 "Auto: collecting telemetry or paused; application not confirmed".into()
             } else {
                 "Configured selection; application not confirmed by this monitor".into()
@@ -181,7 +198,9 @@ fn status_json(
         "text": text,
         "tooltip": tooltip,
         "class": classes,
-        "alt": class_name,
+        "alt": indicator,
+        "turbo_available": eligibility.turbo_available,
+        "turbo_reason": eligibility.turbo_reason,
         "configured_mode": class_name,
         "recommended_mode": recommended_mode,
         "application": application,
@@ -221,6 +240,7 @@ mod tests {
                 epp: None,
             },
             gpu: None,
+            intel: None,
             gpu_error: None,
             memory: crate::hardware::memory::MemoryInfo {
                 total_mb: 1,
@@ -236,6 +256,10 @@ mod tests {
             Some((Mode::Turbo, "synthetic workload".into())),
             None,
             Path::new("/fixture/config.toml"),
+            &crate::calibration::Status {
+                turbo_available: true,
+                turbo_reason: "verified".into(),
+            },
         );
         assert_eq!(output["configured_mode"], "auto");
         assert_eq!(output["recommended_mode"], "turbo");

@@ -20,6 +20,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn active_clock_reset_requires_explicit_request() {
+        let mut config = Config {
+            active_mode: Mode::Chill,
+            ..Config::default()
+        };
+        config.chill.gpu_lock_max_clock_mhz = Some(1500);
+        config.active.gpu_reset_clocks = false;
+        let active = config.get_profile(Mode::Active);
+        assert_eq!(active.gpu_lock_max_clock_mhz, None);
+        assert!(!active.gpu_reset_clocks);
+        config.active.gpu_reset_clocks = true;
+        assert!(config.get_profile(Mode::Active).gpu_reset_clocks);
+    }
+
+    #[test]
     fn portable_defaults_do_not_request_machine_specific_gpu_operations() {
         let config = Config::default();
         let value = toml::Value::try_from(&config).unwrap();
@@ -70,10 +85,10 @@ mod tests {
     #[test]
     fn generated_profiles_use_all_cpu_policies_and_arbitrary_gpu_range() {
         let root = capability_fixture(true);
-        let config = Config::for_hardware(&root, Some((60.2, 200.8))).unwrap();
+        let config = Config::for_hardware(&root, Some((60.2, 200.8)), Some(150.0)).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(config.chill.gpu_power_limit_w, Some(61));
-        assert_eq!(config.active.gpu_power_limit_w, Some(130));
+        assert_eq!(config.active.gpu_power_limit_w, Some(150));
         assert_eq!(config.turbo.gpu_power_limit_w, Some(200));
         assert_eq!(config.chill.cpu_governor, "powersave");
         assert_eq!(config.turbo.cpu_governor, "performance");
@@ -85,9 +100,21 @@ mod tests {
     }
 
     #[test]
+    fn automatic_setup_keeps_cpu_controls_if_gpu_default_is_fractional() {
+        let root = capability_fixture(false);
+        let config = Config::detect_profiles(&root, Some((30.0, 95.0)), Some(62.5)).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(config.chill.cpu_governor, "powersave");
+        assert_eq!(config.turbo.cpu_governor, "performance");
+        for profile in [config.chill, config.active, config.turbo] {
+            assert_eq!(profile.gpu_power_limit_w, None);
+        }
+    }
+
+    #[test]
     fn generated_cpu_only_profiles_do_not_require_epp() {
         let root = capability_fixture(false);
-        let config = Config::for_hardware(&root, None).unwrap();
+        let config = Config::for_hardware(&root, None, None).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(config.active.cpu_epp, None);
         assert_eq!(config.active.gpu_power_limit_w, None);
@@ -98,7 +125,7 @@ mod tests {
     fn advertised_epp_without_a_policy_interface_is_not_requested() {
         let root = capability_fixture(true);
         fs::remove_file(root.join("cpufreq/policy4/energy_performance_preference")).unwrap();
-        let config = Config::for_hardware(&root, None).unwrap();
+        let config = Config::for_hardware(&root, None, None).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(config.chill.cpu_epp, None);
         assert_eq!(config.active.cpu_epp, None);
@@ -146,14 +173,14 @@ mod tests {
             Some((201.0, 200.0)),
             Some((60.2, 60.8)),
         ] {
-            assert!(Config::for_hardware(&root, range).is_err());
+            assert!(Config::for_hardware(&root, range, Some(150.0)).is_err());
         }
         fs::write(
             root.join("cpufreq/policy4/scaling_available_governors"),
             "ondemand",
         )
         .unwrap();
-        assert!(Config::for_hardware(&root, None).is_err());
+        assert!(Config::for_hardware(&root, None, None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -166,6 +193,15 @@ mod tests {
             .save_to(Path::new("/dev/null/zenflow-test.toml"))
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn unknown_or_fractional_vendor_default_does_not_invent_a_stock_cap() {
+        let root = capability_fixture(true);
+        for stock in [None, Some(150.5), Some(59.0), Some(201.0)] {
+            assert!(Config::for_hardware(&root, Some((60.2, 200.8)), stock).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -536,8 +572,38 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Eligibility is measured evidence, never a manually configured boolean.
+    pub fn turbo_available(&self) -> bool {
+        crate::calibration::eligibility(self).is_ok()
+    }
+
+    pub fn require_mode(&self, mode: Mode) -> Result<(), String> {
+        if mode == Mode::Turbo {
+            crate::calibration::eligibility(self)?;
+        }
+        Ok(())
+    }
+    /// Optional GPU telemetry must not prevent use of a supported CPU.
+    pub fn detect_profiles(
+        cpu_root: &Path,
+        limits: Option<(f32, f32)>,
+        stock: Option<f32>,
+    ) -> Result<Self, String> {
+        if limits.is_some() {
+            match Self::for_hardware(cpu_root, limits, stock) {
+                Ok(config) => return Ok(config),
+                Err(error) => eprintln!("Retrying with CPU-only profiles: {error}"),
+            }
+        }
+        Self::for_hardware(cpu_root, None, None)
+    }
+
     /// Generate new profiles without writing configuration or changing hardware.
-    pub fn for_hardware(cpu_root: &Path, gpu_limits: Option<(f32, f32)>) -> Result<Self, String> {
+    pub fn for_hardware(
+        cpu_root: &Path,
+        gpu_limits: Option<(f32, f32)>,
+        gpu_default_w: Option<f32>,
+    ) -> Result<Self, String> {
         let (governors, epp) = crate::hardware::cpu::CpuManager::capabilities(cpu_root)?;
         let limits = match gpu_limits {
             Some((min, max))
@@ -549,7 +615,10 @@ impl Config {
             {
                 let low = min.ceil() as u32;
                 let high = max.floor() as u32;
-                Some([low, low + (high - low) / 2, high])
+                let stock = gpu_default_w.filter(|v| v.is_finite() && v.fract() == 0.0
+                    && *v >= min && *v <= max)
+                    .ok_or("Exact vendor default GPU power is unavailable; cannot generate a stock Active baseline")? as u32;
+                Some([low, stock, high])
             }
             Some(_) => return Err("Invalid GPU power range".into()),
             None => None,
@@ -591,6 +660,7 @@ impl Config {
                 .then(|| choices[i].1.to_string());
             profile.gpu_power_limit_w = limits.map(|values| values[i]);
         }
+        config.active.description = "Штатная производительность без ограничений Chill".into();
         config.validate()?;
         Ok(config)
     }
@@ -629,7 +699,7 @@ impl Config {
         Ok(config)
     }
 
-    fn check_protected_path(path: &Path) -> io::Result<()> {
+    pub(crate) fn check_protected_path(path: &Path) -> io::Result<()> {
         for ancestor in path.ancestors() {
             match fs::symlink_metadata(ancestor) {
                 Ok(meta)

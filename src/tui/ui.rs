@@ -1,5 +1,5 @@
 use crate::config::Mode;
-use crate::tui::app::App;
+use crate::tui::app::{App, TurboAction};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -9,21 +9,68 @@ use ratatui::{
 };
 
 pub fn render(f: &mut Frame, app: &App) {
-    if f.area().width < 80 || f.area().height < 28 {
-        let text = format!(
-            "ZENFLOW | configured: {}\n{}\n{}\n1/2/3/4: select  S: setup  R: refresh  Q: quit",
-            app.config.active_mode, app.auto_reason, app.log_message
+    // In short windows prefer the compact view over clipping the update command.
+    let min_height = if app.update.is_some() { 33 } else { 28 };
+    if f.area().width < 80 || f.area().height < min_height {
+        let cpu = &app.state.cpu;
+        let mem = &app.state.memory;
+        let temperature = cpu
+            .temperature_c
+            .map(|value| format!("{value:.0}°C"))
+            .unwrap_or_else(|| "—".into());
+        let gpu = app
+            .state
+            .gpu
+            .as_ref()
+            .map(|gpu| format!("GPU  {}%  {}°C", gpu.util_gpu_percent, gpu.temperature_c))
+            .unwrap_or_else(|| "GPU  —".into());
+        let mut text = format!(
+            "Режим: {}  |  {}\nCPU  {} MHz  {}  {}\n{}\nОЗУ  {:.1} / {:.1} GB\n\n[1] Chill  [2] Active  [3] {}  [4] Auto\n[Q] Выход\n\n{}\n{}",
+            app.selection()
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "—".into()),
+            if app.is_root { "ROOT" } else { "MONITOR" },
+            cpu.avg_freq_mhz,
+            temperature,
+            cpu.current_governor,
+            gpu,
+            mem.used_mb as f32 / 1024.0,
+            mem.total_mb as f32 / 1024.0,
+            match app.turbo_action() {
+                TurboAction::Calibrate => "Тест",
+                TurboAction::Apply => "Turbo",
+                TurboAction::Locked => "Недоступен",
+            },
+            app.log_message,
+            app.auto_reason
         );
-        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), f.area());
+        if let Some(tag) = &app.update {
+            text.push_str(&format!(
+                "\nДоступно обновление: {tag}\n{}",
+                crate::updates::INSTALL
+            ));
+        }
+        let compact = Paragraph::new(text)
+            .style(Style::default().fg(Color::White))
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .title(" ⚡ ZENFLOW ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            );
+        f.render_widget(compact, f.area());
         return;
     }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),  // Header
-            Constraint::Length(12), // CPU & GPU Cards
-            Constraint::Length(9),  // Mode Selector Cards (4 columns)
-            Constraint::Min(4),     // Memory & Status Footer
+            Constraint::Length(3),                                        // Header
+            Constraint::Length(12),                                       // CPU & GPU Cards
+            Constraint::Length(9), // Mode Selector Cards (4 columns)
+            Constraint::Length(if app.update.is_some() { 9 } else { 6 }), // Status
+            Constraint::Min(0),    // Keep spare space outside the status panel
         ])
         .split(f.area());
 
@@ -78,7 +125,9 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     };
 
     let mut status_spans = vec![Span::raw("configured: ")];
-    if app.config.active_mode == Mode::Auto {
+    if app.selection().is_none() {
+        status_spans.push(Span::raw("— (нет допуска)"));
+    } else if app.config.active_mode == Mode::Auto {
         let (eff_color, eff_icon) = match app.auto_effective_mode {
             Mode::Chill => (Color::Green, "🍃"),
             Mode::Active => (Color::Blue, "🎮"),
@@ -316,6 +365,8 @@ fn render_hardware(f: &mut Frame, app: &App, area: Rect) {
             Paragraph::new(clocks_text).style(Style::default().fg(Color::DarkGray)),
             gpu_layout[4],
         );
+    } else if let Some(ref intel) = app.state.intel {
+        f.render_widget(Paragraph::new(intel.to_string()), gpu_inner);
     } else {
         f.render_widget(
             Paragraph::new(
@@ -373,7 +424,14 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::White),
         )),
         Line::from(format!("• CPU: {}", app.config.chill.cpu_governor)),
-        Line::from(format!("• GPU: {:?} W", app.config.chill.gpu_power_limit_w)),
+        Line::from(format!(
+            "• GPU: {}",
+            app.config
+                .chill
+                .gpu_power_limit_w
+                .map(|w| format!("{w} W"))
+                .unwrap_or_else(|| "по умолчанию".into())
+        )),
         Line::from("• Hardware-dependent limits"),
     ];
     f.render_widget(Paragraph::new(chill_text), chill_inner);
@@ -409,15 +467,19 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(format!("• CPU: {}", app.config.active.cpu_governor)),
         Line::from(format!(
-            "• GPU: {:?} W",
-            app.config.active.gpu_power_limit_w
+            "• GPU: {}",
+            app.config
+                .active
+                .gpu_power_limit_w
+                .map(|w| format!("{w} W"))
+                .unwrap_or_else(|| "по умолчанию".into())
         )),
         Line::from("• Hardware-dependent limits"),
     ];
     f.render_widget(Paragraph::new(active_text), active_inner);
 
     // Turbo Card [3]
-    let is_turbo = active_mode == Mode::Turbo;
+    let is_turbo = app.selection() == Some(Mode::Turbo);
     let turbo_border_style = if is_turbo {
         Style::default()
             .fg(Color::LightRed)
@@ -426,10 +488,11 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
     let turbo_block = Block::default()
-        .title(if is_turbo {
-            " ▶ [3] 🚀 TURBO "
-        } else {
-            " [3] 🚀 TURBO "
+        .title(match app.turbo_action() {
+            TurboAction::Calibrate => " [3] TURBO · ТЕСТ ",
+            TurboAction::Locked => " [3] TURBO ",
+            TurboAction::Apply if is_turbo => " ▶ [3] 🚀 TURBO ",
+            TurboAction::Apply => " [3] 🚀 TURBO ",
         })
         .borders(Borders::ALL)
         .border_type(if is_turbo {
@@ -440,15 +503,39 @@ fn render_modes(f: &mut Frame, app: &App, area: Rect) {
         .border_style(turbo_border_style);
     let turbo_inner = turbo_block.inner(mode_chunks[2]);
     f.render_widget(turbo_block, mode_chunks[2]);
-    let turbo_text = vec![
-        Line::from(Span::styled(
-            "• ИИ / Тяжелые игры",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(format!("• CPU: {}", app.config.turbo.cpu_governor)),
-        Line::from(format!("• GPU: {:?} W", app.config.turbo.gpu_power_limit_w)),
-        Line::from("• Hardware-dependent limits"),
-    ];
+    let turbo_text = if !app.turbo_available {
+        if app.can_calibrate {
+            vec![
+                Line::from("[3] Подтверждение"),
+                Line::from("Нагрузка ~3–5 мин"),
+                Line::from("Ctrl+C — отмена"),
+                Line::from("Успех → Turbo"),
+            ]
+        } else {
+            vec![
+                Line::from("Turbo недоступен"),
+                Line::from("Нужна системная"),
+                Line::from("панель ZenFlow"),
+            ]
+        }
+    } else {
+        vec![
+            Line::from(Span::styled(
+                "• ИИ / Тяжелые игры",
+                Style::default().fg(Color::White),
+            )),
+            Line::from(format!("• CPU: {}", app.config.turbo.cpu_governor)),
+            Line::from(format!(
+                "• GPU: {}",
+                app.config
+                    .turbo
+                    .gpu_power_limit_w
+                    .map(|w| format!("{w} W"))
+                    .unwrap_or_else(|| "по умолчанию".into())
+            )),
+            Line::from("• Hardware-dependent limits"),
+        ]
+    };
     f.render_widget(Paragraph::new(turbo_text), turbo_inner);
 
     // Auto Card [4]
@@ -553,8 +640,21 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         Span::raw(" Chill  "),
         Span::styled(" [2] ", Style::default().bg(Color::Blue).fg(Color::Black)),
         Span::raw(" Active  "),
-        Span::styled(" [3] ", Style::default().bg(Color::Red).fg(Color::Black)),
-        Span::raw(" Turbo  "),
+        Span::styled(
+            " [3] ",
+            Style::default()
+                .bg(if app.turbo_available {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                })
+                .fg(Color::Black),
+        ),
+        Span::raw(match app.turbo_action() {
+            TurboAction::Calibrate => " Тест  ",
+            TurboAction::Apply => " Turbo  ",
+            TurboAction::Locked => " Недоступно  ",
+        }),
         Span::styled(" [4] ", Style::default().bg(Color::Cyan).fg(Color::Black)),
         Span::raw(" Auto  "),
         Span::styled(
@@ -566,15 +666,31 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
             " [R] ",
             Style::default().bg(Color::DarkGray).fg(Color::White),
         ),
-        Span::raw(" Обновить  "),
+        Span::raw(" Датчики  "),
         Span::styled(
             " [Q] ",
             Style::default().bg(Color::DarkGray).fg(Color::White),
         ),
         Span::raw(" Выход"),
     ]);
+    let mut lines = vec![hotkeys];
+    if let Some(tag) = &app.update {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "↑ Доступно обновление: ",
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!("v{} → {tag}", env!("CARGO_PKG_VERSION"))),
+        ]));
+        lines.push(Line::from(Span::styled(
+            crate::updates::INSTALL,
+            Style::default().fg(Color::Cyan),
+        )));
+    }
     f.render_widget(
-        Paragraph::new(hotkeys).wrap(Wrap { trim: true }),
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
         footer_layout[2],
     );
 }
@@ -585,6 +701,25 @@ fn safe_ratio(value: f64, limit: f64) -> f64 {
     } else {
         (value / limit).clamp(0.0, 1.0)
     }
+}
+
+pub(super) fn confirm_calibration(f: &mut ratatui::Frame<'_>) {
+    let prompt = Paragraph::new(vec![
+        Line::styled(
+            "Запустить калибровку Turbo?",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::from("[д / y] Запустить   [Esc] Отмена"),
+        Line::from(""),
+        Line::from("Несколько минут нагрузки на CPU и, при необходимости, GPU."),
+        Line::from("Закрой игры и подключи питание. Ctrl+C прервёт тест."),
+        Line::from("Если GPU прогреется, возможен один дополнительный замер."),
+        Line::from("При успехе ZenFlow попробует включить Turbo."),
+    ])
+    .wrap(Wrap { trim: true });
+    f.render_widget(prompt, f.area());
 }
 
 #[cfg(test)]

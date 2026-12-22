@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "zenflow"
-version = "0.1.0-dev.2"
+version = "0.1.0-dev.4"
 dependencies = [
  "clap",
  "colored",
@@ -3011,6 +3011,7 @@ dependencies = [
  "libc",
  "ratatui",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "sysinfo",

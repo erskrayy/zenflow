@@ -49,7 +49,7 @@ def replace_file(path, content, executable=False):
             os.unlink(temporary)
 
 
-def install(payload, root):
+def install(payload, root, initial_mode=None):
     protected = root == Path('/')
     if protected and os.geteuid() != 0:
         raise ValueError('System installation requires administrator authorization')
@@ -75,7 +75,14 @@ def install(payload, root):
         parsed = tomllib.loads(result.stdout)
         if not all(isinstance(parsed.get(key), dict) for key in ['chill', 'active', 'turbo']):
             raise ValueError('Invalid generated hardware profiles')
-        generated = result.stdout.encode()
+        text = result.stdout
+        if initial_mode:
+            import re
+            text = re.sub(r'^active_mode\s*=.*$', f'active_mode = "{initial_mode}"',
+                          text, count=1, flags=re.MULTILINE)
+            if tomllib.loads(text).get('active_mode') != initial_mode:
+                raise ValueError('Could not set the initial profile')
+        generated = text.encode()
     else:
         tomllib.loads(config.read_text())  # Refuse malformed configuration; never overwrite it.
     # Back up only files this installation replaces. Existing profiles stay byte-for-byte intact.
@@ -99,6 +106,7 @@ def install(payload, root):
         config.chmod(0o644)
     print(f'Installed Zenflow under {root}; existing configuration preserved. No hardware settings applied.')
     print('Use zenflow status; zenflow chill|active|turbo|auto; zenflow tui. Continuous Auto requires an open tuning panel.')
+    print('The installer will calibrate Turbo next when a user terminal is available. AI credentials are not required.')
 
 
 def main():
@@ -106,12 +114,13 @@ def main():
     parser.add_argument('payload', type=Path)
     parser.add_argument('--destdir', type=Path, default=Path('/'), help='Unprivileged packaging test destination')
     parser.add_argument('--unlock-session', help='Authorize the installing local login session')
+    parser.add_argument('--initial-mode', choices=['auto', 'active', 'chill'])
     args = parser.parse_args()
     previous_umask = os.umask(0o022)
     try:
         # Do not resolve destination symlinks before check_path can reject them.
         root = Path(os.path.abspath(args.destdir))
-        install(args.payload.absolute(), root)
+        install(args.payload.absolute(), root, args.initial_mode)
         if args.unlock_session:
             if root != Path('/') or os.geteuid() != 0:
                 raise ValueError('Session unlock requires system installation')

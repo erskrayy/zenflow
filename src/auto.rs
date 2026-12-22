@@ -19,6 +19,8 @@ pub struct AutoEngine {
     cached_process_match: Option<(Mode, String)>,
     last_cpu_refresh: Instant,
     cpu_usage: Option<f32>,
+    core_pressure: f32,
+    turbo_available: bool,
     explicit_start: Option<Instant>,
     downscale_start: Option<Instant>,
     downscale_peak: Mode,
@@ -35,7 +37,7 @@ impl AutoEngine {
         sys.refresh_processes(ProcessesToUpdate::All, true);
         Self {
             sys,
-            current_applied: if initial_mode.is_concrete() {
+            current_applied: if initial_mode.is_concrete() && initial_mode != Mode::Turbo {
                 initial_mode
             } else {
                 Mode::Active
@@ -48,6 +50,8 @@ impl AutoEngine {
             cached_process_match: None,
             last_cpu_refresh: Instant::now(),
             cpu_usage: None,
+            core_pressure: 0.0,
+            turbo_available: false,
             explicit_start: None,
             downscale_start: None,
             downscale_peak: Mode::Chill,
@@ -55,6 +59,30 @@ impl AutoEngine {
             applied: false,
             thermal_limited: false,
             thermal_sensors: (false, false),
+        }
+    }
+
+    /// Turbo requires current hardware/profile calibration evidence from the owner.
+    pub fn set_turbo_available(&mut self, available: bool) {
+        if self.turbo_available != available {
+            self.turbo_available = available;
+            if !available {
+                self.current_applied = self.eligible_mode(self.current_applied);
+                self.candidate_mode = self.eligible_mode(self.candidate_mode);
+                self.downscale_peak = self.eligible_mode(self.downscale_peak);
+                self.applied = false;
+            }
+            self.candidate_start = Instant::now();
+            self.explicit_start = None;
+            self.downscale_start = None;
+        }
+    }
+
+    fn eligible_mode(&self, mode: Mode) -> Mode {
+        if mode == Mode::Turbo && !self.turbo_available {
+            Mode::Active
+        } else {
+            mode
         }
     }
 
@@ -90,7 +118,7 @@ impl AutoEngine {
     /// Only the application owner can acknowledge a successful hardware change.
     pub fn mark_applied(&mut self, mode: Mode) {
         if mode.is_concrete() {
-            self.current_applied = mode;
+            self.current_applied = self.eligible_mode(mode);
             self.applied = true;
             self.downscale_start = None;
         }
@@ -148,8 +176,17 @@ impl AutoEngine {
             }
         }
         if self.last_cpu_refresh.elapsed() >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
+            let elapsed = self.last_cpu_refresh.elapsed();
             self.sys.refresh_cpu_all();
             self.last_cpu_refresh = Instant::now();
+            let peak = self
+                .sys
+                .cpus()
+                .iter()
+                .map(|cpu| cpu.usage())
+                .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+                .fold(0.0_f32, f32::max);
+            self.update_core_pressure(peak, elapsed);
             let cpu = self.sys.global_cpu_usage();
             self.cpu_usage = (cpu.is_finite() && (0.0..=100.0).contains(&cpu)).then_some(cpu);
         }
@@ -159,6 +196,7 @@ impl AutoEngine {
             self.explicit_start = None;
             self.downscale_start = None;
             self.cached_process_match = None;
+            self.core_pressure = 0.0;
             self.last_process_refresh = Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now);
@@ -184,7 +222,7 @@ impl AutoEngine {
         }
 
         // 2. Determine raw candidate mode
-        let metrics = Self::evaluate_metrics(hw, cpu_usage, cfg);
+        let metrics = Self::evaluate_metrics(hw, cpu_usage.max(self.core_pressure), cfg);
         let (raw_candidate, reason, is_explicit_process) =
             Self::strongest_signal(self.cached_process_match.as_ref(), metrics);
 
@@ -205,6 +243,13 @@ impl AutoEngine {
         cfg: &AutoConfig,
         now: Instant,
     ) -> AutoDecision {
+        let eligible = self.eligible_mode(raw_candidate);
+        let reason = if eligible != raw_candidate {
+            format!("Turbo недоступен без подтвержденной калибровки; {reason}")
+        } else {
+            reason
+        };
+        let raw_candidate = eligible;
         // 3. First run initialization
         if !self.initialized {
             self.initialized = true;
@@ -212,7 +257,12 @@ impl AutoEngine {
             self.candidate_start = now;
             self.explicit_start = is_explicit_process.then_some(now);
             return AutoDecision {
-                target_mode: raw_candidate,
+                // A first metric sample cannot establish sustained Turbo demand.
+                target_mode: if raw_candidate == Mode::Turbo {
+                    Mode::Active
+                } else {
+                    raw_candidate
+                },
                 reason,
                 changed: true,
             };
@@ -268,7 +318,15 @@ impl AutoEngine {
         let target_mode = if changed && self.applied && is_downscale {
             self.downscale_peak
         } else if changed {
-            raw_candidate
+            if raw_candidate == Mode::Turbo
+                && !self.applied
+                && !process_ready
+                && now.duration_since(self.candidate_start) < Duration::from_secs(5)
+            {
+                Mode::Active
+            } else {
+                raw_candidate
+            }
         } else {
             self.current_applied
         };
@@ -283,6 +341,24 @@ impl AutoEngine {
             reason,
             changed,
         }
+    }
+
+    /// Track the busiest logical CPU so single-thread work is not diluted by
+    /// idle cores. Fast attack and slower release retain short workload gaps.
+    fn update_core_pressure(&mut self, peak: f32, elapsed: Duration) {
+        if !peak.is_finite() || !(0.0..=100.0).contains(&peak) {
+            self.core_pressure = 0.0;
+            return;
+        }
+        if elapsed > Duration::from_secs(10) {
+            self.core_pressure = 0.0;
+            self.candidate_start = Instant::now();
+            self.explicit_start = None;
+            self.downscale_start = None;
+        }
+        let tau = if peak > self.core_pressure { 1.5 } else { 6.0 };
+        let alpha = 1.0 - (-elapsed.as_secs_f32().min(2.0) / tau).exp();
+        self.core_pressure += alpha * (peak - self.core_pressure);
     }
 
     fn rank(mode: Mode) -> u8 {
@@ -324,7 +400,7 @@ impl AutoEngine {
             return (
                 Mode::Turbo,
                 format!(
-                    "Тяжелая нагрузка: GPU {}% ({:.1}W), CPU {:.0}%",
+                    "Тяжелая нагрузка: GPU {}% ({:.1}W), CPU/ядро {:.0}%",
                     gpu_util, gpu_power, cpu_usage
                 ),
             );
@@ -334,7 +410,7 @@ impl AutoEngine {
             return (
                 Mode::Active,
                 format!(
-                    "Умеренная нагрузка: GPU {}% ({:.1}W), CPU {:.0}%",
+                    "Умеренная нагрузка: GPU {}% ({:.1}W), CPU/ядро {:.0}%",
                     gpu_util, gpu_power, cpu_usage
                 ),
             );
@@ -343,7 +419,7 @@ impl AutoEngine {
         (
             Mode::Chill,
             format!(
-                "Простой / рабочий стол: GPU {:.1}W, CPU {:.0}%",
+                "Простой / рабочий стол: GPU {:.1}W, CPU/ядро {:.0}%",
                 gpu_power, cpu_usage
             ),
         )
@@ -456,6 +532,119 @@ impl AutoEngine {
 mod tests {
     use super::*;
 
+    #[test]
+    fn uncalibrated_turbo_is_clamped_at_every_entry_point() {
+        let mut engine = AutoEngine::new(Mode::Turbo);
+        assert_eq!(engine.current_mode(), Mode::Active);
+        engine.mark_applied(Mode::Turbo);
+        assert_eq!(engine.current_mode(), Mode::Active);
+        let cfg = AutoConfig::default();
+        let now = Instant::now();
+        for seconds in [0, 6, 60] {
+            let decision = engine.consider_candidate(
+                Mode::Turbo,
+                "heavy".into(),
+                true,
+                &cfg,
+                now + Duration::from_secs(seconds),
+            );
+            assert_eq!(decision.target_mode, Mode::Active);
+            assert!(decision.reason.contains("калибровки"));
+        }
+        engine.set_turbo_available(true);
+        engine.mark_applied(Mode::Turbo);
+        engine.set_turbo_available(false);
+        assert_eq!(engine.current_mode(), Mode::Active);
+        assert!(
+            engine
+                .consider_candidate(Mode::Turbo, "load".into(), true, &cfg, Instant::now())
+                .changed
+        );
+    }
+
+    #[test]
+    fn first_turbo_sample_and_unacknowledged_retry_need_sustained_evidence() {
+        let mut engine = calibrated_engine(Mode::Active);
+        let cfg = AutoConfig::default();
+        let now = Instant::now();
+        for millis in [0, 200, 4999] {
+            let decision = engine.consider_candidate(
+                Mode::Turbo,
+                "spike".into(),
+                false,
+                &cfg,
+                now + Duration::from_millis(millis),
+            );
+            assert_eq!(decision.target_mode, Mode::Active);
+        }
+        assert_eq!(
+            engine
+                .consider_candidate(
+                    Mode::Turbo,
+                    "sustained".into(),
+                    false,
+                    &cfg,
+                    now + Duration::from_secs(5)
+                )
+                .target_mode,
+            Mode::Turbo
+        );
+    }
+
+    #[test]
+    fn sustained_single_core_pressure_escapes_low_global_average_and_decays() {
+        let mut engine = calibrated_engine(Mode::Chill);
+        let cfg = AutoConfig::default();
+        let state = idle_hardware();
+        engine.update_core_pressure(100.0, Duration::from_millis(200));
+        assert!(
+            engine.core_pressure < cfg.turbo_cpu_util as f32,
+            "one spike cannot imply Turbo"
+        );
+        for _ in 0..5 {
+            engine.update_core_pressure(100.0, Duration::from_secs(1));
+        }
+        assert_eq!(
+            AutoEngine::evaluate_metrics(&state, 6.25_f32.max(engine.core_pressure), &cfg).0,
+            Mode::Turbo
+        );
+        engine.update_core_pressure(0.0, Duration::from_secs(1));
+        assert!(
+            engine.core_pressure > cfg.turbo_cpu_util as f32,
+            "brief workload gap retains demand"
+        );
+        for _ in 0..30 {
+            engine.update_core_pressure(0.0, Duration::from_secs(1));
+        }
+        assert_eq!(
+            AutoEngine::evaluate_metrics(&state, engine.core_pressure, &cfg).0,
+            Mode::Chill
+        );
+    }
+
+    #[test]
+    fn missing_telemetry_discards_core_pressure_and_thermal_override_is_immediate() {
+        let mut engine = calibrated_engine(Mode::Turbo);
+        engine.mark_applied(Mode::Turbo);
+        engine.core_pressure = 100.0;
+        let mut state = idle_hardware();
+        state.gpu_error = Some("missing".into());
+        engine.evaluate(&state, &AutoConfig::default());
+        assert_eq!(engine.core_pressure, 0.0);
+        state.cpu.temperature_c = Some(96.0);
+        assert_eq!(
+            engine.evaluate(&state, &AutoConfig::default()).target_mode,
+            Mode::Chill
+        );
+    }
+
+    fn calibrated_engine(mode: Mode) -> AutoEngine {
+        let mut engine = AutoEngine::new(mode);
+        engine.set_turbo_available(true);
+        engine.current_applied = mode;
+        engine
+    }
+
     fn idle_hardware() -> HardwareState {
         HardwareState {
             cpu: crate::hardware::cpu::CpuInfo {
@@ -471,6 +660,7 @@ mod tests {
                 epp: None,
             },
             gpu: None,
+            intel: None,
             gpu_error: None,
             memory: crate::hardware::memory::MemoryInfo {
                 total_mb: 4096,
@@ -484,7 +674,7 @@ mod tests {
 
     #[test]
     fn returning_load_cancels_downscale_and_success_starts_a_fresh_interval() {
-        let mut engine = AutoEngine::new(Mode::Turbo);
+        let mut engine = calibrated_engine(Mode::Turbo);
         let cfg = AutoConfig::default();
         let now = Instant::now();
         engine.consider_candidate(Mode::Turbo, "initial".into(), false, &cfg, now);
@@ -517,7 +707,7 @@ mod tests {
 
     #[test]
     fn downscale_survives_alternating_lower_load_levels() {
-        let mut engine = AutoEngine::new(Mode::Turbo);
+        let mut engine = calibrated_engine(Mode::Turbo);
         let cfg = AutoConfig::default();
         let now = Instant::now();
         engine.consider_candidate(Mode::Turbo, "initial".into(), false, &cfg, now);
@@ -560,7 +750,7 @@ mod tests {
                 cfg.downscale_delay_secs.max(20) + 2,
             ),
         ] {
-            let mut engine = AutoEngine::new(initial);
+            let mut engine = calibrated_engine(initial);
             let start = Instant::now();
             engine.consider_candidate(initial, "initial".into(), false, &cfg, start);
             engine.mark_applied(initial);
@@ -583,7 +773,7 @@ mod tests {
 
     #[test]
     fn process_shortcut_requires_its_own_continuous_evidence() {
-        let mut engine = AutoEngine::new(Mode::Chill);
+        let mut engine = calibrated_engine(Mode::Chill);
         let cfg = AutoConfig::default();
         let now = Instant::now();
         engine.consider_candidate(Mode::Chill, "initial".into(), false, &cfg, now);
@@ -612,7 +802,7 @@ mod tests {
 
     #[test]
     fn thermal_limit_overrides_heavy_process_and_recovers_only_after_cooling() {
-        let mut engine = AutoEngine::new(Mode::Turbo);
+        let mut engine = calibrated_engine(Mode::Turbo);
         engine.mark_applied(Mode::Turbo);
         let mut state = idle_hardware();
         state.cpu.temperature_c = Some(86.0);
@@ -717,7 +907,7 @@ mod tests {
 
     #[test]
     fn unsampled_cpu_cannot_trigger_the_first_application() {
-        let mut engine = AutoEngine::new(Mode::Active);
+        let mut engine = calibrated_engine(Mode::Active);
         let decision = engine.evaluate(&idle_hardware(), &AutoConfig::default());
         assert!(!decision.changed, "CPU deltas need two spaced samples");
         assert_eq!(decision.target_mode, Mode::Active);
@@ -725,7 +915,7 @@ mod tests {
 
     #[test]
     fn missing_gpu_samples_interrupt_sustained_load() {
-        let mut engine = AutoEngine::new(Mode::Chill);
+        let mut engine = calibrated_engine(Mode::Chill);
         let cfg = AutoConfig::default();
         let begin = Instant::now();
         engine.consider_candidate(Mode::Chill, "idle".into(), false, &cfg, begin);
@@ -751,7 +941,7 @@ mod tests {
     fn failed_gpu_telemetry_never_triggers_an_auto_application() {
         let mut state = idle_hardware();
         state.gpu_error = Some("synthetic query failure".into());
-        let mut engine = AutoEngine::new(Mode::Turbo);
+        let mut engine = calibrated_engine(Mode::Turbo);
         let result = engine.evaluate(&state, &AutoConfig::default());
         assert!(!result.changed);
         assert_eq!(result.target_mode, Mode::Turbo);
@@ -760,7 +950,7 @@ mod tests {
 
     #[test]
     fn recommendation_does_not_confirm_an_unapplied_profile() {
-        let mut engine = AutoEngine::new(Mode::Active);
+        let mut engine = calibrated_engine(Mode::Active);
         let decision = engine.consider_candidate(
             Mode::Turbo,
             "load".into(),
@@ -769,13 +959,13 @@ mod tests {
             Instant::now(),
         );
         assert!(decision.changed);
-        assert_eq!(decision.target_mode, Mode::Turbo);
+        assert_eq!(decision.target_mode, Mode::Active);
         assert_eq!(engine.current_mode(), Mode::Active);
     }
 
     #[test]
     fn an_unacknowledged_application_is_retried() {
-        let mut engine = AutoEngine::new(Mode::Active);
+        let mut engine = calibrated_engine(Mode::Active);
         let now = Instant::now();
         let cfg = AutoConfig::default();
         engine.consider_candidate(Mode::Chill, "idle".into(), false, &cfg, now);
@@ -791,7 +981,7 @@ mod tests {
 
     #[test]
     fn metric_upgrade_waits_five_seconds_and_failed_upgrade_stays_pending() {
-        let mut engine = AutoEngine::new(Mode::Chill);
+        let mut engine = calibrated_engine(Mode::Chill);
         let now = Instant::now();
         let cfg = AutoConfig::default();
         engine.consider_candidate(Mode::Chill, "idle".into(), false, &cfg, now);
@@ -851,7 +1041,7 @@ mod tests {
 
     #[test]
     fn explicit_upgrade_waits_600ms_and_downscale_is_delayed() {
-        let mut engine = AutoEngine::new(Mode::Active);
+        let mut engine = calibrated_engine(Mode::Active);
         let cfg = AutoConfig::default();
         let now = Instant::now();
         engine.consider_candidate(Mode::Active, "game".into(), true, &cfg, now);
@@ -912,7 +1102,7 @@ mod tests {
 
     #[test]
     fn fluctuating_lower_candidates_downscale_to_the_highest_recent_demand() {
-        let mut engine = AutoEngine::new(Mode::Turbo);
+        let mut engine = calibrated_engine(Mode::Turbo);
         let cfg = AutoConfig {
             downscale_delay_secs: 30,
             ..AutoConfig::default()
@@ -987,12 +1177,41 @@ mod tests {
 
     #[test]
     fn monitor_recommendation_keeps_history_between_polls() {
-        let mut engine = AutoEngine::new(Mode::Active);
-        engine.cpu_usage = Some(0.0);
+        // This exercises recommendation history, not host sampling. Keep the
+        // caches valid even if the parallel suite deschedules this thread.
+        let now = Instant::now();
+        let refresh_after = now + Duration::from_secs(3600);
+        let mut engine = AutoEngine {
+            sys: System::new().unwrap(),
+            current_applied: Mode::Active,
+            candidate_mode: Mode::Active,
+            candidate_start: now,
+            last_process_refresh: refresh_after,
+            cached_process_match: None,
+            last_cpu_refresh: refresh_after,
+            cpu_usage: Some(0.0),
+            core_pressure: 0.0,
+            turbo_available: true,
+            explicit_start: None,
+            downscale_start: None,
+            downscale_peak: Mode::Chill,
+            initialized: true,
+            applied: false,
+            thermal_limited: false,
+            thermal_sensors: (false, false),
+        };
         let cfg = AutoConfig::default();
         let first = engine.recommend(&idle_hardware(), &cfg);
         assert_eq!(first.target_mode, Mode::Chill);
         assert!(first.changed);
+        assert_eq!(engine.current_mode(), Mode::Chill);
+        let second = engine.recommend(&idle_hardware(), &cfg);
+        assert_eq!(second.target_mode, Mode::Chill);
+        assert!(!second.changed);
+        assert_eq!(engine.last_cpu_refresh, refresh_after);
+        assert_eq!(engine.last_process_refresh, refresh_after);
+        assert!(engine.sys.cpus().is_empty());
+        assert!(engine.sys.processes().is_empty());
         let now = Instant::now();
         let spike = engine.consider_candidate(Mode::Turbo, "short spike".into(), false, &cfg, now);
         assert!(!spike.changed);

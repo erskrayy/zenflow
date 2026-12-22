@@ -1,8 +1,10 @@
 pub mod amd;
 pub mod cpu;
 pub mod gpu;
+pub mod intel;
 pub mod memory;
 pub mod nvml;
+pub(crate) mod snapshot;
 
 use crate::config::ProfileConfig;
 use crate::privilege::Privilege;
@@ -14,6 +16,7 @@ use memory::{MemoryInfo, MemoryManager};
 pub struct HardwareState {
     pub cpu: CpuInfo,
     pub gpu: Option<GpuInfo>,
+    pub intel: Option<intel::IntelGpu>,
     pub gpu_error: Option<String>,
     pub memory: MemoryInfo,
 }
@@ -25,6 +28,7 @@ pub struct HardwareController {
 
 #[derive(Debug, Clone)]
 pub struct ApplyReport {
+    pub recovery: Option<String>,
     pub cpu_status: Result<String, String>,
     pub gpu_status: Result<String, String>,
     pub memory_status: Result<String, String>,
@@ -47,7 +51,11 @@ impl ApplyReport {
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(errors.join("; "))
+            let error = errors.join("; ");
+            Err(match self.recovery {
+                Some(recovery) => format!("{recovery}. {error}"),
+                None => error,
+            })
         }
     }
 }
@@ -73,6 +81,11 @@ impl HardwareController {
         };
         HardwareState {
             cpu: self.cpu_manager.get_info(),
+            intel: if gpu.is_none() && gpu_error.is_none() {
+                intel::IntelGpu::read(std::path::Path::new("/sys/class/drm"))
+            } else {
+                None
+            },
             gpu,
             gpu_error,
             memory: MemoryManager::get_info(),
@@ -88,6 +101,9 @@ impl HardwareController {
 }
 
 trait Backend {
+    type Snapshot;
+    fn capture(&mut self, profile: &ProfileConfig) -> Result<Self::Snapshot, String>;
+    fn restore(&mut self, snapshot: Self::Snapshot, gpu_touched: bool) -> Result<(), String>;
     fn preflight(&mut self, profile: &ProfileConfig) -> Result<bool, String>;
     fn cpu(&mut self, profile: &ProfileConfig) -> Result<(), String>;
     fn gpu(&mut self, profile: &ProfileConfig) -> Result<(), String>;
@@ -97,12 +113,25 @@ trait Backend {
 struct SystemBackend;
 
 impl Backend for SystemBackend {
+    type Snapshot = snapshot::Snapshot;
+    fn capture(&mut self, profile: &ProfileConfig) -> Result<Self::Snapshot, String> {
+        let info = if snapshot::needs_gpu_readback(profile) {
+            GpuManager::new().read_info()?
+        } else {
+            None
+        };
+        snapshot::Snapshot::capture(&[profile], info.as_ref())
+    }
+    fn restore(&mut self, snapshot: Self::Snapshot, gpu_touched: bool) -> Result<(), String> {
+        snapshot.restore(gpu_touched)
+    }
     fn preflight(&mut self, profile: &ProfileConfig) -> Result<bool, String> {
         CpuManager::preflight(profile)?;
         GpuManager::preflight(profile)
     }
     fn cpu(&mut self, profile: &ProfileConfig) -> Result<(), String> {
-        CpuManager::apply_profile(profile)
+        CpuManager::apply_profile(profile)?;
+        CpuManager::verify_profile(profile)
     }
     fn gpu(&mut self, profile: &ProfileConfig) -> Result<(), String> {
         // Remove an offset before lowering clocks or power. Positive offsets are last.
@@ -123,7 +152,7 @@ impl Backend for SystemBackend {
             GpuManager::check_offset_temperature()?;
             nvml::set_core_offset(offset)?;
         }
-        Ok(())
+        snapshot::verify_gpu(profile)
     }
     fn memory(&mut self) -> Result<(), String> {
         MemoryManager::trim_caches()
@@ -132,6 +161,7 @@ impl Backend for SystemBackend {
 
 fn failed_preflight(error: String) -> ApplyReport {
     ApplyReport {
+        recovery: None,
         cpu_status: Err(format!("Preflight: {error}")),
         gpu_status: Err("Not attempted".into()),
         memory_status: Err("Not attempted".into()),
@@ -143,11 +173,41 @@ fn apply_with(profile: &ProfileConfig, backend: &mut impl Backend) -> ApplyRepor
         Ok(available) => available,
         Err(error) => return failed_preflight(error),
     };
+    let snapshot = match backend.capture(profile) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return failed_preflight(format!("Cannot snapshot settings: {error}")),
+    };
+    let mut report = write_profile(profile, backend, gpu_available);
+    if !report.is_success() {
+        let gpu_touched = gpu_available && report.cpu_status.is_ok();
+        let memory_touched =
+            profile.trim_memory && report.cpu_status.is_ok() && report.gpu_status.is_ok();
+        let mut outcome = match backend.restore(snapshot, gpu_touched) {
+            Ok(()) => "Saved settings restored and verified".to_owned(),
+            Err(e) => format!("Rollback incomplete: {e}"),
+        };
+        if gpu_touched && (profile.gpu_reset_clocks || profile.gpu_lock_max_clock_mhz.is_some()) {
+            outcome.push_str(". GPU clock locks cannot be restored");
+        }
+        if memory_touched {
+            outcome.push_str(". Cache operations cannot be undone");
+        }
+        report.recovery = Some(outcome);
+    }
+    report
+}
+
+fn write_profile(
+    profile: &ProfileConfig,
+    backend: &mut impl Backend,
+    gpu_available: bool,
+) -> ApplyReport {
     let cpu_status = backend
         .cpu(profile)
         .map(|_| "Requested governor, EPP and frequency limit written".into());
     if cpu_status.is_err() {
         return ApplyReport {
+            recovery: None,
             cpu_status,
             gpu_status: Err("Not attempted after CPU failure".into()),
             memory_status: Err("Not attempted after CPU failure".into()),
@@ -170,6 +230,7 @@ fn apply_with(profile: &ProfileConfig, backend: &mut impl Backend) -> ApplyRepor
         Ok("Unchanged (cache trimming disabled)".into())
     };
     ApplyReport {
+        recovery: None,
         cpu_status,
         gpu_status,
         memory_status,
@@ -182,11 +243,29 @@ mod tests {
 
     #[derive(Default)]
     struct FakeBackend {
+        restored: Option<bool>,
+        restore_error: bool,
         fail: Option<&'static str>,
         gpu_present: bool,
         writes: Vec<&'static str>,
     }
     impl Backend for FakeBackend {
+        type Snapshot = ();
+        fn capture(&mut self, _: &ProfileConfig) -> Result<(), String> {
+            if self.fail == Some("snapshot") {
+                Err("snapshot unavailable".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn restore(&mut self, _: (), gpu_touched: bool) -> Result<(), String> {
+            self.restored = Some(gpu_touched);
+            if self.restore_error {
+                Err("restore rejected".into())
+            } else {
+                Ok(())
+            }
+        }
         fn preflight(&mut self, _: &ProfileConfig) -> Result<bool, String> {
             if self.fail == Some("preflight") {
                 Err("invalid device limits".into())
@@ -213,6 +292,39 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn rollback_reports_both_failures_and_leaves_untouched_gpu_alone() {
+        for (failure, gpu_touched) in [("cpu", false), ("gpu", true), ("memory", true)] {
+            let mut backend = FakeBackend {
+                fail: Some(failure),
+                gpu_present: true,
+                restore_error: true,
+                ..Default::default()
+            };
+            let mut profile = crate::config::Config::default().active;
+            profile.trim_memory = true;
+            let error = apply_with(&profile, &mut backend)
+                .into_result()
+                .unwrap_err();
+            assert_eq!(backend.restored, Some(gpu_touched));
+            assert!(
+                error.contains("restore rejected")
+                    && error.contains(&format!("{failure} rejected"))
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_failure_prevents_all_writes() {
+        let mut backend = FakeBackend {
+            fail: Some("snapshot"),
+            ..Default::default()
+        };
+        let report = apply_with(&crate::config::Config::default().active, &mut backend);
+        assert!(report.into_result().unwrap_err().contains("snapshot"));
+        assert!(backend.writes.is_empty() && backend.restored.is_none());
     }
 
     #[test]

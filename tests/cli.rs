@@ -10,6 +10,89 @@ use std::time::Duration;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[test]
+fn calibration_help_documents_explicit_unprivileged_bounded_workload() {
+    let sandbox = Sandbox::new();
+    let result = sandbox.run(&["calibrate", "--help"]);
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    for flag in [
+        "--status",
+        "--as-user",
+        "--timeout-secs",
+        "--repeats",
+        "--ai",
+        "--builtin",
+    ] {
+        assert!(text.contains(flag), "missing {flag}");
+    }
+    assert!(!sandbox.0.join(".config").exists());
+}
+
+#[test]
+fn builtin_calibration_is_explicit_and_still_requires_authorization() {
+    let sandbox = Sandbox::new();
+    for args in [
+        vec!["calibrate", "--builtin", "--status"],
+        vec![
+            "calibrate",
+            "--builtin",
+            "--as-user",
+            "1000",
+            "--",
+            "/bin/true",
+        ],
+    ] {
+        let result = sandbox.run(&args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("cannot be used"));
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        let result = sandbox.run(&["calibrate", "--builtin", "--as-user", "1000"]);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("requires an explicitly authorized")
+        );
+    }
+    assert!(!sandbox.0.join(".config").exists());
+}
+
+#[test]
+fn uncalibrated_turbo_selection_is_rejected_without_saving() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let result = sandbox.run(&["select", "turbo"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("calibrat"));
+    assert!(!sandbox.0.join(".config").exists());
+}
+
+#[test]
+fn calibration_status_is_system_scoped_even_with_broken_user_configuration() {
+    let sandbox = Sandbox::new();
+    let directory = sandbox.0.join(".config/zenflow");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("config.toml");
+    fs::write(&path, "[broken user config\n").unwrap();
+    for args in [
+        vec!["calibrate", "--status", "--json"],
+        vec!["status", "--json"],
+    ] {
+        let output = sandbox.run(&args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(value["turbo_available"].is_boolean());
+        assert!(!value["turbo_reason"].as_str().unwrap().trim().is_empty());
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), "[broken user config\n");
+}
+
+#[test]
 fn generated_configuration_is_toml_without_touching_user_files() {
     let sandbox = Sandbox::new();
     let result = sandbox.run(&["generate-config"]);
@@ -43,6 +126,7 @@ impl Sandbox {
             .args(args)
             .env("HOME", &self.0)
             .env("XDG_CONFIG_HOME", self.0.join(".config"))
+            .env("XDG_CACHE_HOME", self.0.join(".cache"))
             .env("PATH", &self.0) // No external commands, including NVIDIA or sudo.
             .output()
             .unwrap()
@@ -54,6 +138,30 @@ impl Drop for Sandbox {
         // Only the unique directory this test created, never a user path.
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn cached_update_only_reports_a_newer_valid_version() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let dir = sandbox.0.join(".cache/zenflow");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, expected) in [
+        ("v9.0.0-dev.10", "v9.0.0-dev.10"),
+        ("v0.0.1", ""),
+        ("v9.0.0;bad", ""),
+    ] {
+        fs::write(dir.join("release"), tag).unwrap();
+        let result = sandbox.run(&["update-notice"]);
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
+    }
+    fs::write(dir.join("release"), "v9.0.0").unwrap();
+    fs::create_dir_all(sandbox.0.join(".config/zenflow")).unwrap();
+    fs::write(sandbox.0.join(".config/zenflow/no-updates"), "").unwrap();
+    assert!(sandbox.run(&["update-notice"]).stdout.is_empty());
 }
 
 #[test]
@@ -329,6 +437,16 @@ fn watch_stream_recovers_from_invalid_config_and_reloads_selection() {
     .unwrap();
     let recovered = next();
     assert_eq!(recovered["configured_mode"], "turbo");
+    let available = recovered["turbo_available"].as_bool().unwrap();
+    assert_eq!(
+        recovered["text"].as_str().unwrap().contains('🔒'),
+        !available
+    );
+    assert_eq!(
+        recovered["alt"],
+        if available { "turbo" } else { "turbo-locked" }
+    );
+    assert!(!recovered["turbo_reason"].as_str().unwrap().is_empty());
     assert!(recovered["recommended_mode"].is_null());
     assert_eq!(recovered["application"], "monitor-only");
 }

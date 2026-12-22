@@ -5,6 +5,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 import os
+import json
+import shlex
+import subprocess
 import time
 
 SOURCE = Path(os.environ.get("ZENFLOW_BRIDGE_SOURCE", Path(__file__).parents[1] / "integrations/darkshadow/zenflow-shell"))
@@ -20,6 +23,7 @@ class BridgeTests(TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.bridge.CACHE = self.root / "cache"
+        self.bridge.STATUS_BINARY = "/nonexistent/zenflow-test-status"
         self.bridge.NOTIFY = "/nonexistent/zenflow-test-notifier"
         self.bridge.PROC = self.root / "proc"
         self.bridge.PROC.mkdir()
@@ -107,10 +111,44 @@ class BridgeTests(TestCase):
 
     def test_cancelled_authorization_reports_failure(self):
         self.bridge.WRAPPER = self.command("wrapper", "echo 'Authorization cancelled' >&2; exit 126")
-        result = self.bridge.apply_profile("turbo")
+        with mock.patch.object(self.bridge, "turbo_status", return_value={"turbo_available": True, "turbo_reason": "Measured gain confirmed"}):
+            result = self.bridge.apply_profile("turbo")
         self.assertFalse(result["ok"])
         self.assertIn("cancelled", result["error"])
         self.assertFalse(self.bridge.action_state()["busy"])
+
+    def test_turbo_status_uses_fixed_read_only_command(self):
+        status = {"turbo_available": True, "turbo_reason": "Measured gain confirmed"}
+        with mock.patch.object(self.bridge.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(status))) as run:
+            self.assertEqual(self.bridge.turbo_status(), status)
+        run.assert_called_once_with([self.bridge.STATUS_BINARY, "calibrate", "--status", "--json"],
+                                    capture_output=True, text=True, timeout=3)
+
+    def test_missing_old_malformed_and_rejected_status_prevent_authorization(self):
+        marker = self.root / "called"
+        self.bridge.WRAPPER = self.command("wrapper", f"touch '{marker}'")
+        statuses = [None, "{}", "not json", "[]",
+                    json.dumps({"turbo_available": "true", "turbo_reason": "bad type"}),
+                    json.dumps({"turbo_available": True}),
+                    json.dumps({"turbo_available": True, "turbo_reason": ""}),
+                    json.dumps({"turbo_available": True, "turbo_reason": "unsafe\ntext"}),
+                    json.dumps({"turbo_available": False, "turbo_reason": "Repeat calibration"})]
+        for content in statuses:
+            with self.subTest(content=content):
+                self.bridge.STATUS_BINARY = ("/nonexistent/zenflow-test-status" if content is None else
+                    self.command("status", "printf '%s' " + shlex.quote(content)))
+                status = self.bridge.turbo_status()
+                self.assertFalse(status["turbo_available"])
+                result = self.bridge.apply_profile("turbo")
+                self.assertFalse(result["ok"])
+                self.assertFalse(marker.exists(), "unverified Turbo must never launch polkit")
+        self.bridge.STATUS_BINARY = self.command("status", "echo failure >&2; exit 1")
+        self.assertFalse(self.bridge.apply_profile("turbo")["ok"])
+        self.assertFalse(marker.exists())
+
+    def test_status_timeout_fails_closed(self):
+        with mock.patch.object(self.bridge.subprocess, "run", side_effect=subprocess.TimeoutExpired("status", 3)):
+            self.assertFalse(self.bridge.turbo_status()["turbo_available"])
 
     def test_invalid_mode_never_executes_wrapper(self):
         marker = self.root / "called"
